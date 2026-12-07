@@ -1,0 +1,31 @@
+# Build outputs
+build*/
+*.vpk
+*.self
+*.velf
+*.elf
+*.o
+*.obj
+*.dSYM/
+
+# User-supplied game data & runtime outputs (never commit)
+bladeslinger_data/
+prepared_data/
+*.apk
+*.obb
+*.zip
+*.so
+*.dll
+*.gxp
+*.sav
+*.log
+*.ppm
+*.bmp
+*.psp2dmp
+
+# OS / editor / Python caches
+.DS_Store
+__pycache__/
+*.pyc
+.vscode/
+.idea/
