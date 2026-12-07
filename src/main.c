@@ -4,7 +4,7 @@
  * Boot sequence:
  *   1. Maximize PS Vita clocks (444/222/222/166 MHz), install crash handler, init logger.
  *   2. Initialize vitaGL (960x544, shader cache in ux0:data/bladeslinger/shader_cache).
- *   3. Initialize single-arena RWX mmap allocator (64 MB for Mono 2.6.5 JIT + Boehm GC).
+ *   3. Initialize single-arena RWX mmap allocator (48 MB for Mono 2.6.5 JIT + Boehm GC).
  *   4. Load & relocate libmono.so (with P048 mono_arch_flush_icache patch) and
  *      libunity.so (with P001-P047 Linux ARM kuser helper patches).
  *   5. Run .init_array ctors, initialize FalsoJNI, invoke libunity.so JNI_OnLoad(&jvm).
@@ -44,12 +44,12 @@ void *__wrap_memcpy(void *dest, const void *src, size_t n) { return sceClibMemcp
 void *__wrap_memmove(void *dest, const void *src, size_t n) { return sceClibMemmove(dest, src, n); }
 void *__wrap_memset(void *s, int c, size_t n) { return sceClibMemset(s, c, n); }
 
-/* Balanced memory budget for ATTRIBUTE2=12 (~330 MB USER_RW on real PS Vita):
- *   Newlib heap = 176 MB (Unity C++ ALLOC_DEFAULT + FileCache + ALLOC_GFX + FMOD)
- *   Mono RWX arena = 64 MB (Boehm GC + Mono JIT; peaks ~11-24 MB)
- *   vitaGL RAM = 36 MB (+ 112 MB CDRAM), libmono+libunity+stack = 15 MB
- *   -> ~39 MB free USER_RW OS headroom on real Vita (~77 MB on Vita3K) */
-int _newlib_heap_size_user = 176 * 1024 * 1024;
+/* Optimized memory budget for ATTRIBUTE2=12 (~330 MB USER_RW on real PS Vita):
+ *   Newlib heap = 192 MB (Unity C++ ALLOC_DEFAULT + ALLOC_GFX + FMOD; covers 165 MB scene-overlap peaks)
+ *   Mono RWX arena = 48 MB (Boehm GC + Mono JIT; Low preset peaks ~13 MB)
+ *   vitaGL RAM = 28 MB (+ 64 MB CDRAM + 12 MB PHYCONT), libmono+libunity+stack = 15 MB
+ *   -> ~47 MB free USER_RW OS headroom on real Vita (~85 MB on Vita3K) & 48 MB free CDRAM */
+int _newlib_heap_size_user = 192 * 1024 * 1024;
 unsigned int sceUserMainThreadStackSize = 4 * 1024 * 1024;
 
 static so_module g_mod_mono;
@@ -96,7 +96,7 @@ int main(int argc, char *argv[]) {
     /* 1. Initialize vitaGL first so CDRAM & GXM pools are reserved cleanly */
     egl_shim_ensure_vgl_init();
     log_free_mem("after_vitaGL");
-    egl_shim_boot_progress(0.10f, "INITIALIZING MONO VM ARENA", "64 MB RWX MEMORY");
+    egl_shim_boot_progress(0.10f, "INITIALIZING MONO VM ARENA", "48 MB RWX MEMORY");
 
     /* 2. Initialize Mono RWX mmap arena & register main thread for Boehm GC */
     mono_gc_vita_init();

@@ -104,10 +104,9 @@ void mono_gc_vita_init(void) {
     memset(g_gc_threads, 0, sizeof(g_gc_threads));
 
     static const size_t kTiers[] = {
-        64u * 1024u * 1024u,
-        56u * 1024u * 1024u,
         48u * 1024u * 1024u,
         40u * 1024u * 1024u,
+        32u * 1024u * 1024u,
     };
     for (size_t i = 0; i < sizeof(kTiers) / sizeof(kTiers[0]); i++) {
         size_t sz = ALIGN_UP_SZ(kTiers[i] + 65536u, 0x100000u);

@@ -33,11 +33,15 @@ static volatile int g_show_hud = 0;
 /* Telemetry counters */
 static uint32_t g_frame_count       = 0;
 static uint32_t g_draws_this_frame  = 0;
+static uint32_t g_tris_this_frame   = 0;
+static uint32_t g_fbo_sw_this_frame = 0;
 static uint32_t g_win_frames        = 0;
 static uint64_t g_win_start_us      = 0;
 static uint64_t g_last_swap_us      = 0;
 static uint64_t g_win_max_frame_us  = 0;
 static uint32_t g_win_draws_sum     = 0;
+static uint64_t g_win_tris_sum      = 0;
+static uint32_t g_win_fbo_sw_sum    = 0;
 static float    g_last_fps          = 0.0f;
 static float    g_last_avg_ms       = 0.0f;
 static float    g_last_max_ms       = 0.0f;
@@ -56,6 +60,7 @@ static uint32_t g_atc_dxt1_count    = 0;
 static uint32_t g_atc_dxt5_count    = 0;
 static uint32_t g_atc_rgba_count    = 0;
 static uint32_t g_rebased_draws     = 0;
+static uint32_t g_tex_upload_kb     = 0;
 
 /* Track bound FBO & attachments to guard depth-only shadow-map FBOs */
 static GLuint g_cur_fbo = 0;
@@ -72,15 +77,16 @@ void egl_shim_ensure_vgl_init(void) {
 
     vglSetSemanticBindingMode(VGL_MODE_POSTPONED);
     vglSetShaderCachePath(DATA_PATH "shader_cache");
-    vglSetupRuntimeShaderCompiler(SHARK_OPT_SAFE, GL_TRUE, GL_FALSE, GL_FALSE);
+    /* Use FP16 fast precision & fast int ALU on SGX543MP4+ USSE2 while keeping SHARK_OPT_SAFE stability */
+    vglSetupRuntimeShaderCompiler(SHARK_OPT_SAFE, GL_TRUE, GL_TRUE, GL_TRUE);
     vglSetParamBufferSize(8u * 1024u * 1024u);
     vglSetCircularPoolSize(8u * 1024u * 1024u);
     vglInitWithCustomSizes(
         0x100000,               /* legacy pool 1 MB */
         DISP_W, DISP_H,
-        36u * 1024u * 1024u,    /* RAM pool 36 MB */
-        80u * 1024u * 1024u,    /* CDRAM pool 80 MB */
-        16u * 1024u * 1024u,    /* PHYCONT pool 16 MB */
+        28u * 1024u * 1024u,    /* RAM pool 28 MB (right-sized for Low preset, +8 MB LPDDR headroom) */
+        64u * 1024u * 1024u,    /* CDRAM pool 64 MB (fbo=0, DXT1/DXT5 half-res, +16 MB CDRAM headroom) */
+        12u * 1024u * 1024u,    /* PHYCONT pool 12 MB (+4 MB PHYCONT headroom) */
         0,
         SCE_GXM_MULTISAMPLE_NONE
     );
@@ -106,8 +112,12 @@ void egl_shim_swap_buffers(void) {
     if (dt > g_win_max_frame_us) g_win_max_frame_us = dt;
     g_win_frames++;
     g_win_draws_sum += g_draws_this_frame;
+    g_win_tris_sum  += g_tris_this_frame;
+    g_win_fbo_sw_sum += g_fbo_sw_this_frame;
     g_last_draws = g_draws_this_frame;
     g_draws_this_frame = 0;
+    g_tris_this_frame  = 0;
+    g_fbo_sw_this_frame = 0;
     g_frame_count++;
 
     if (g_show_hud) {
@@ -126,6 +136,8 @@ void egl_shim_swap_buffers(void) {
         g_last_avg_ms = ((float)win_us / 1000.0f) / (float)g_win_frames;
         g_last_max_ms = (float)g_win_max_frame_us / 1000.0f;
         uint32_t avg_draws = g_win_draws_sum / g_win_frames;
+        uint32_t avg_tris  = (uint32_t)(g_win_tris_sum / g_win_frames);
+        uint32_t avg_fbo   = g_win_fbo_sw_sum / g_win_frames;
 
         SceKernelFreeMemorySizeInfo mi;
         memset(&mi, 0, sizeof(mi));
@@ -141,12 +153,13 @@ void egl_shim_swap_buffers(void) {
 
         struct mallinfo mheap = mallinfo();
         uint32_t heap_mb = (uint32_t)((size_t)mheap.uordblks / (1024u * 1024u));
-        LOGI("[PERF] frame=%u fps=%.1f avg=%.1fms max=%.1fms draws=%u lpddr=%uMB vram=%uMB heap=%uMB mono=%u/%uMB(pk=%u) sh=%u/%u lp=%d rb_kb=%u atc=%u/%u/%u rb=%u",
-             (unsigned)g_frame_count, g_last_fps, g_last_avg_ms, g_last_max_ms, (unsigned)avg_draws,
+        LOGI("[PERF] frame=%u fps=%.1f avg=%.1fms max=%.1fms draws=%u tris=%u fbo=%u lpddr=%uMB vram=%uMB heap=%uMB mono=%u/%uMB(pk=%u) sh=%u/%u lp=%d rb_kb=%u tex_mb=%u atc=%u/%u/%u rb=%u",
+             (unsigned)g_frame_count, g_last_fps, g_last_avg_ms, g_last_max_ms,
+             (unsigned)avg_draws, (unsigned)avg_tris, (unsigned)avg_fbo,
              (unsigned)g_last_free_ram_mb, (unsigned)g_last_free_vram_mb, (unsigned)heap_mb,
              (unsigned)mu, (unsigned)mt, (unsigned)mp,
              (unsigned)g_shaders_compiled, (unsigned)g_programs_linked, (int)g_live_programs,
-             (unsigned)(g_rebase_ebo_bytes / 1024u),
+             (unsigned)(g_rebase_ebo_bytes / 1024u), (unsigned)(g_tex_upload_kb / 1024u),
              (unsigned)g_atc_dxt1_count, (unsigned)g_atc_dxt5_count, (unsigned)g_atc_rgba_count,
              (unsigned)g_rebased_draws);
 
@@ -154,6 +167,8 @@ void egl_shim_swap_buffers(void) {
         g_win_frames       = 0;
         g_win_max_frame_us = 0;
         g_win_draws_sum    = 0;
+        g_win_tris_sum     = 0;
+        g_win_fbo_sw_sum   = 0;
     }
 }
 
@@ -163,10 +178,14 @@ void egl_shim_swap_buffers(void) {
 const GLubyte *bs_glGetString(GLenum name) {
     switch (name) {
         case GL_VENDOR:
-            return (const GLubyte *)"Imagination Technologies";
+            return (const GLubyte *)"Qualcomm";
         case GL_RENDERER:
-            /* Recognized by Bladeslinger PlatformQualitySettings ("SGX" + "544" -> SGX544 TiledRenderer) */
-            return (const GLubyte *)"PowerVR SGX 544MP";
+            /* Select Bladeslinger's official Low preset in PlatformQualitySettings
+             * (Gpu=Adreno205, Cpu=Low): ShaderLOD=100, SAVE_FILLRATE, Blob shadows,
+             * Reflections=Off, ScreenFX/DOF/Refraction/Lukemaps=Off, BlingCPU/Fillrate=Off,
+             * BlendWeights=1, MaxMeshLOD=1, Aniso=Off, while preserving Fog, WeaponTrails,
+             * LightProbes, and native 960x544 Vita resolution. */
+            return (const GLubyte *)"Adreno (TM) 205";
         case GL_VERSION:
             return (const GLubyte *)"OpenGL ES 2.0 build 1.8";
         case GL_SHADING_LANGUAGE_VERSION:
@@ -182,8 +201,7 @@ const GLubyte *bs_glGetString(GLenum name) {
                 "GL_OES_packed_depth_stencil "
                 "GL_OES_rgb8_rgba8 "
                 "GL_OES_texture_npot "
-                "GL_IMG_texture_npot "
-                "GL_EXT_texture_filter_anisotropic";
+                "GL_IMG_texture_npot";
         default:
             return glGetString(name);
     }
@@ -212,7 +230,7 @@ void bs_glGetIntegerv(GLenum pname, GLint *params) {
             return;
         case 0x84FE: /* GL_TEXTURE_MAX_ANISOTROPY_EXT */
         case 0x84FF: /* GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT */
-            *params = 4; return;
+            *params = 1; return;
         case 0x8CA6: /* GL_FRAMEBUFFER_BINDING */
             *params = (GLint)g_cur_fbo; return;
         default:
@@ -474,7 +492,7 @@ void bs_glDeleteTextures(GLsizei n, const GLuint *textures) {
 #define MAX_TRACKED_ATTRIBS 16
 #define EBO_GEN_SLOTS       512
 #define REBASE_CACHE_SLOTS  512
-#define REBASE_EBO_BUDGET_B (4u * 1024u * 1024u)
+#define REBASE_EBO_BUDGET_B (2u * 1024u * 1024u)
 
 static GLuint    g_bound_vbo = 0;
 static GLuint    g_bound_ebo = 0;
@@ -597,8 +615,13 @@ static void flush_rebased_attribs(void) {
 }
 
 void bs_glBindBuffer(GLenum target, GLuint buffer) {
-    if (target == GL_ARRAY_BUFFER) g_bound_vbo = buffer;
-    else if (target == GL_ELEMENT_ARRAY_BUFFER) g_bound_ebo = buffer;
+    if (target == GL_ARRAY_BUFFER) {
+        if (g_bound_vbo == buffer) return;
+        g_bound_vbo = buffer;
+    } else if (target == GL_ELEMENT_ARRAY_BUFFER) {
+        if (g_bound_ebo == buffer) return;
+        g_bound_ebo = buffer;
+    }
     glBindBuffer(target, buffer);
 }
 
@@ -636,12 +659,20 @@ void bs_glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const v
 }
 
 void bs_glEnableVertexAttribArray(GLuint index) {
-    if (index < MAX_TRACKED_ATTRIBS) g_attrib_en_mask |= (1u << index);
+    if (index < MAX_TRACKED_ATTRIBS) {
+        uint32_t bit = (1u << index);
+        if (g_attrib_en_mask & bit) return;
+        g_attrib_en_mask |= bit;
+    }
     glEnableVertexAttribArray(index);
 }
 
 void bs_glDisableVertexAttribArray(GLuint index) {
-    if (index < MAX_TRACKED_ATTRIBS) g_attrib_en_mask &= ~(1u << index);
+    if (index < MAX_TRACKED_ATTRIBS) {
+        uint32_t bit = (1u << index);
+        if (!(g_attrib_en_mask & bit)) return;
+        g_attrib_en_mask &= ~bit;
+    }
     glDisableVertexAttribArray(index);
 }
 
@@ -777,6 +808,7 @@ void bs_glCompressedTexImage2D(GLenum target, GLint level, GLenum internalformat
                                        width, height, border, (GLsizei)out_sz, tmp);
                 free(tmp);
                 g_atc_dxt1_count++;
+                g_tex_upload_kb += (uint32_t)((out_sz + 1023u) >> 10);
                 return;
             }
         } else if (aligned4 && internalformat == BS_GL_ATC_RGBA_INTERPOLATED_ALPHA_AMD) {
@@ -788,6 +820,7 @@ void bs_glCompressedTexImage2D(GLenum target, GLint level, GLenum internalformat
                                        width, height, border, (GLsizei)out_sz, tmp);
                 free(tmp);
                 g_atc_dxt5_count++;
+                g_tex_upload_kb += (uint32_t)((out_sz + 1023u) >> 10);
                 return;
             }
         }
@@ -800,6 +833,7 @@ void bs_glCompressedTexImage2D(GLenum target, GLint level, GLenum internalformat
             glTexImage2D(target, level, GL_RGBA, width, height, border, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
             free(rgba);
             g_atc_rgba_count++;
+            g_tex_upload_kb += (uint32_t)(((size_t)width * (size_t)height * 4u + 1023u) >> 10);
         }
         return;
     }
@@ -866,6 +900,8 @@ static void draw_elements_rebased_exec(GLenum mode, GLsizei count, uint16_t imin
 
 void bs_glDrawElements(GLenum mode, GLsizei count, GLenum type, const void *indices) {
     g_draws_this_frame++;
+    if (mode == GL_TRIANGLES && count >= 3) g_tris_this_frame += (uint32_t)(count / 3);
+    else if ((mode == GL_TRIANGLE_STRIP || mode == GL_TRIANGLE_FAN) && count >= 3) g_tris_this_frame += (uint32_t)(count - 2);
 
     /* Path A: Static-batched VBO with client-side CPU index buffer (EBO == 0, VBO != 0).
      * Unity 3.5.7 dynamically stitches frustum-culled static-batch index runs into a CPU scratch
@@ -1003,6 +1039,8 @@ plain_draw:
 
 void bs_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
     g_draws_this_frame++;
+    if (mode == GL_TRIANGLES && count >= 3) g_tris_this_frame += (uint32_t)(count / 3);
+    else if ((mode == GL_TRIANGLE_STRIP || mode == GL_TRIANGLE_FAN) && count >= 3) g_tris_this_frame += (uint32_t)(count - 2);
     flush_rebased_attribs();
     glDrawArrays(mode, first, count);
 }
@@ -1078,6 +1116,8 @@ void bs_glDeleteFramebuffers(GLsizei n, const GLuint *ids) {
 }
 
 void bs_glBindFramebuffer(GLenum target, GLuint fb) {
+    if (fb == g_cur_fbo) return;
+    g_fbo_sw_this_frame++;
     g_cur_fbo = fb;
     g_cur_real_fbo = vfbo_lookup_or_create(fb, __builtin_return_address(0));
     glBindFramebuffer(target, g_cur_real_fbo);
