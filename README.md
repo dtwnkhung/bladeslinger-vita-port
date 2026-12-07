@@ -28,15 +28,17 @@ Tested with *Bladeslinger* Android v1.5.2 (`com.kerosenegames.bsep1free`, Unity 
 > passing Vita3K does not guarantee identical behavior on real SGX543MP4+ hardware, so
 > visual quirks, shader compile hitches, or device-specific issues may still occur.
 
-## Screenshots (Captured on Vita3K)
+## Screenshots (Captured on Vita3K — Low Graphics Preset)
 
 | Main Menu | Chapter 1 Canyon Combat |
 | :---: | :---: |
 | ![Main Menu](screenshots/01_main_menu.png) | ![Chapter 1 Canyon Combat](screenshots/02_chapter1_combat.png) |
-| **Chapter 2 Cavern (Hulking Bruiser)** | **Chapter 5 Boss: The Barman** |
-| ![Chapter 2 Cavern](screenshots/03_chapter2_cavern.png) | ![Chapter 5 Boss: The Barman](screenshots/04_chapter5_boss_barman.png) |
-| **Chapter 6 Final Boss: The Sheriff** | **Horde Mode Arena (Wave 1)** |
-| ![Chapter 6 Final Boss: The Sheriff](screenshots/05_chapter6_boss_sheriff.png) | ![Horde Mode Arena](screenshots/06_horde_arena.png) |
+| **Chapter 2 Cavern (2v1 Hulking Bruiser)** | **Chapter 3 Jailhouse** |
+| ![Chapter 2 Cavern](screenshots/03_chapter2_cavern.png) | ![Chapter 3 Jailhouse](screenshots/07_chapter3_jailhouse.png) |
+| **Chapter 5 Boss: The Barman** | **Chapter 6 Final Boss: The Sheriff** |
+| ![Chapter 5 Boss: The Barman](screenshots/04_chapter5_boss_barman.png) | ![Chapter 6 Final Boss: The Sheriff](screenshots/05_chapter6_boss_sheriff.png) |
+| **Horde Mode Arena (Wave 1)** | **Building Interior Combat (`Interior_09`)** |
+| ![Horde Mode Arena](screenshots/06_horde_arena.png) | ![Building Interior Combat](screenshots/08_interior_combat.png) |
 
 ## What you need before starting
 
@@ -150,8 +152,19 @@ control scheme calibrated for `960x544` 2-Hand Traditional Mode (zero modificati
 
 ## Technical Highlights & Optimizations
 
-- **Mono 2.6.5 JIT & Cooperative Boehm GC Runtime:** Dedicated **64 MB contiguous RWX
-  arena** (`kuKernelMemProtect`, observed peak 15 MB) with `MAP_FIXED` support,
+- **PS Vita Low Graphics Preset & GPU Pipeline Optimization:** Reports Bladeslinger's
+  official **Low** tier (`Adreno 205` profile) by default so `PlatformQualitySettings`
+  cleanly disables redundant offscreen passes (realtime `CharacterShadowCam` FBOs,
+  `128×128` planar reflection cameras, `ScreenFX`, `Lukemaps`, `Bling`, anisotropic
+  filtering) and switches to `ShaderLOD=100`, `SAVE_FILLRATE`, `MaximumMeshLOD=1`, and
+  1-bone skinning — cutting per-frame FBO switches from `2–4 → 0` and lifting heavy-scene
+  FPS by `+45%` to `+322%` on Vita3K while preserving native `960×544` resolution, fog,
+  weapon trails, light probes, and gameplay clarity. Paired with **FP16 USSE2** shader
+  precision (`use_fastmath`/`use_fastprecision`/`use_fastint`), redundant GL state/FBO
+  filtering, and right-sized memory pools (`192 MB` Newlib heap / `48 MB` Mono RWX /
+  `28 MB` vitaGL RAM / `64 MB` CDRAM / `12 MB` PHYCONT).
+- **Mono 2.6.5 JIT & Cooperative Boehm GC Runtime:** Dedicated **48 MB contiguous RWX
+  arena** (`kuKernelMemProtect`, observed peak `13–15 MB`) with `MAP_FIXED` support,
   `kuKernelFlushCaches` I-cache flush hook, `MONO_DEBUG=explicit-null-checks` (avoiding
   unhandled POSIX `SIGSEGV` null traps), ARMv7 `dmb ish` replacements for deprecated ARMv6
   CP15 barriers, and conservative kernel stack-range scanning (`sceKernelGetThreadInfo`).
@@ -179,9 +192,10 @@ control scheme calibrated for `960x544` 2-Hand Traditional Mode (zero modificati
 - **First-load shader compilation hitches:** Entering a scene for the first time compiles
   its shaders via `libshacccg.suprx` and caches `.gxp` binaries to
   `ux0:data/bladeslinger/shader_cache/v5/`; subsequent visits load directly from cache.
-- **Heavy multi-enemy combat dips:** Large scenes with multiple active enemies (such as
-  *Chapter 2 Cavern* 2v1 combat) can dip below 20 FPS on emulator; real-device profiling
-  and overclock testing are planned.
+- **Graphics quality preset:** Defaults to Bladeslinger's official **Low** graphics tier
+  for optimal PS Vita frame pacing and memory headroom (native `960×544` resolution, fog,
+  and weapon trails remain enabled; realtime reflection/shadow FBOs and `ScreenFX` are
+  disabled). Real-device profiling on PCH-1000/2000 is still pending.
 - **Intro/Logo video clips:** Startup `.mov` logo clips are cleanly skipped so boot
   advances straight to the Main Menu without stalling.
 - **Online/Android services:** Third-party monetization and analytics SDKs (`GoogleIAB`,
