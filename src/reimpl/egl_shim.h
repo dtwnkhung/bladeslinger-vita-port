@@ -12,10 +12,28 @@ void egl_shim_ensure_vgl_init(void);
 void egl_shim_boot_progress(float progress, const char *title, const char *subtitle);
 void egl_shim_swap_buffers(void);
 void egl_shim_toggle_hud(void);
+int  egl_shim_get_hud(void);
+void egl_shim_set_fps_cap(int fps);
+int  egl_shim_get_fps_cap(void);
+void egl_shim_invalidate_gl_state(void);
 
 #define BS_SFP __attribute__((pcs("aapcs")))
 
 /* GLES 2.0 / 1.1 wrappers exported to libunity.so (float-arg functions use pcs("aapcs")) */
+void bs_glUseProgram(GLuint program);
+void bs_glActiveTexture(GLenum texture);
+void bs_glBindTexture(GLenum target, GLuint texture);
+void bs_glEnable(GLenum cap);
+void bs_glDisable(GLenum cap);
+void bs_glDepthMask(GLboolean flag);
+void bs_glDepthFunc(GLenum func);
+void bs_glBlendFunc(GLenum sfactor, GLenum dfactor);
+void bs_glBlendFuncSeparate(GLenum srcRGB, GLenum dstRGB, GLenum srcAlpha, GLenum dstAlpha);
+void bs_glColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a);
+void bs_glCullFace(GLenum mode);
+void bs_glFrontFace(GLenum mode);
+void bs_glViewport(GLint x, GLint y, GLsizei width, GLsizei height);
+void bs_glScissor(GLint x, GLint y, GLsizei width, GLsizei height);
 const GLubyte *bs_glGetString(GLenum name);
 void bs_glGetIntegerv(GLenum pname, GLint *params);
 void bs_glGetFloatv(GLenum pname, GLfloat *params);

@@ -23,11 +23,12 @@
  *   - START              : Pause (KEYCODE_BACK=4 -> KeyCode.Escape + joystick button 7)
  *   - SELECT             : Inventory / Spirit Cards tap + joystick button 6
  *   - Front Touchscreen  : Direct multi-touch (ptrs 0..3) for menus, QTEs & 1H/2H gestures
- *   - L + R + SELECT     : Toggle live FPS/RAM/VRAM HUD
+ *   - L + R + SELECT     : Toggle In-Game Trainer menu (Combat / Gear / World / QoL & HUD)
  */
 #include "reimpl/input_vita.h"
 #include "reimpl/egl_shim.h"
 #include "reimpl/test_harness.h"
+#include "reimpl/trainer_vita.h"
 #include "jni/unity_jni.h"
 #include "reimpl/logger.h"
 
@@ -73,6 +74,12 @@ typedef void (*native_key_fn)(JNIEnv *, jobject, jint, jint, jboolean, int, jint
 static uint32_t g_prev_buttons = 0;
 static int      g_prev_hud_chord = 0;
 
+/* Real front-touch active bounds queried via sceTouchGetPanelInfo (fallback: 0..1920 x 0..1088) */
+static float    g_touch_min_x = 0.0f;
+static float    g_touch_min_y = 0.0f;
+static float    g_touch_span_x = 1920.0f;
+static float    g_touch_span_y = 1088.0f;
+
 /* Pointers 0..3: front touchscreen / replay touch */
 static int      g_touch_active[4] = {0};
 static float    g_touch_x[4] = {0}, g_touch_y[4] = {0};
@@ -105,6 +112,20 @@ static float stick_norm(uint8_t raw) {
 void input_vita_init(void) {
     sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
     sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);
+    SceTouchPanelInfo pinfo;
+    memset(&pinfo, 0, sizeof(pinfo));
+    if (sceTouchGetPanelInfo(SCE_TOUCH_PORT_FRONT, &pinfo) >= 0 &&
+        pinfo.maxAaX > pinfo.minAaX && pinfo.maxAaY > pinfo.minAaY) {
+        g_touch_min_x  = (float)pinfo.minAaX;
+        g_touch_min_y  = (float)pinfo.minAaY;
+        g_touch_span_x = (float)(pinfo.maxAaX - pinfo.minAaX);
+        g_touch_span_y = (float)(pinfo.maxAaY - pinfo.minAaY);
+    } else {
+        g_touch_min_x  = 0.0f;
+        g_touch_min_y  = 0.0f;
+        g_touch_span_x = 1920.0f;
+        g_touch_span_y = 1088.0f;
+    }
     g_prev_buttons = 0;
     g_prev_hud_chord = 0;
     memset(g_touch_active, 0, sizeof(g_touch_active));
@@ -113,7 +134,8 @@ void input_vita_init(void) {
     g_vact_kind = ACT_NONE;
     g_vact_step = 0;
     g_vact_total = 0;
-    LOGI("[INPUT] Hybrid PS Vita Dual-Analog + Button Bridge + Front Touchscreen initialized");
+    LOGI("[INPUT] Hybrid PS Vita Dual-Analog + Button Bridge + Front Touchscreen initialized (touch=%.0fx%.0f)",
+         g_touch_span_x, g_touch_span_y);
 }
 
 static void start_virt_swipe(native_touch_fn fn_touch, jobject player, jlong now_ms,
@@ -154,9 +176,19 @@ void input_vita_poll_and_inject(jobject player) {
     pad.lx = pad.ly = pad.rx = pad.ry = 128;
     sceCtrlPeekBufferPositive(0, &pad, 1);
 
+    /* When PS Vita system overlay / LiveArea / dialog intercepts input, neutralize
+     * physical buttons, sticks & touch so system interactions never leak into gameplay. */
+    int intercepted = (pad.buttons & SCE_CTRL_INTERCEPTED) != 0;
+    if (intercepted) {
+        pad.buttons = 0;
+        pad.lx = pad.ly = pad.rx = pad.ry = 128;
+    }
+
     SceTouchData td;
     memset(&td, 0, sizeof(td));
-    sceTouchPeek(SCE_TOUCH_PORT_FRONT, &td, 1);
+    if (!intercepted) {
+        sceTouchPeek(SCE_TOUCH_PORT_FRONT, &td, 1);
+    }
 
     ReplayOverride ov;
     test_harness_get_override(&ov);
@@ -167,14 +199,49 @@ void input_vita_poll_and_inject(jobject player) {
     uint8_t rx_u = ov.active ? ov.rx : pad.rx;
     uint8_t ry_u = ov.active ? ov.ry : pad.ry;
 
-    /* Loader shortcut: L + R + SELECT toggles live FPS/RAM/VRAM HUD */
-    int hud_chord = ((buttons & (SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER | SCE_CTRL_SELECT)) ==
-                     (SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER | SCE_CTRL_SELECT));
-    if (hud_chord && !g_prev_hud_chord) {
-        egl_shim_toggle_hud();
+    /* Loader shortcut: L + R + SELECT toggles In-Game Trainer menu */
+    uint32_t raw_buttons = buttons;
+    int trainer_chord = ((buttons & (SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER | SCE_CTRL_SELECT)) ==
+                         (SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER | SCE_CTRL_SELECT));
+    if (trainer_chord && !g_prev_hud_chord) {
+        trainer_vita_toggle();
     }
-    g_prev_hud_chord = hud_chord;
-    if (hud_chord) buttons &= ~(SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER | SCE_CTRL_SELECT);
+    g_prev_hud_chord = trainer_chord;
+    if (trainer_chord) buttons &= ~(SCE_CTRL_LTRIGGER | SCE_CTRL_RTRIGGER | SCE_CTRL_SELECT);
+
+    /* While Trainer overlay is open, route physical inputs to Trainer and block gameplay injection */
+    if (trainer_vita_is_open()) {
+        trainer_vita_handle_buttons(raw_buttons);
+        if (fn_joy_ax) {
+            fn_joy_ax(&jni, player, 1, 0, 0.0f);
+            fn_joy_ax(&jni, player, 1, 1, 0.0f);
+            fn_joy_ax(&jni, player, 1, 3, 0.0f);
+            fn_joy_ax(&jni, player, 1, 4, 0.0f);
+        }
+        if (fn_touch) {
+            jlong now_ms = (jlong)(sceKernelGetProcessTimeWide() / 1000ULL);
+            for (int i = 0; i < 4; i++) {
+                if (g_touch_active[i]) {
+                    fn_touch(&jni, player, i, g_touch_x[i], g_touch_y[i], ME_UP, now_ms, ME_SRC_TOUCH);
+                    g_touch_active[i] = 0;
+                }
+            }
+            if (g_lstick_down) {
+                fn_touch(&jni, player, 4, g_lstick_x, g_lstick_y, ME_UP, now_ms, ME_SRC_TOUCH);
+                g_lstick_down = 0;
+            }
+            if (g_rstick_down) {
+                fn_touch(&jni, player, 5, g_rstick_x, g_rstick_y, ME_UP, now_ms, ME_SRC_TOUCH);
+                g_rstick_down = 0;
+            }
+            if (g_vact_kind != ACT_NONE) {
+                fn_touch(&jni, player, 6, g_vact_cur_x, g_vact_cur_y, ME_UP, now_ms, ME_SRC_TOUCH);
+                g_vact_kind = ACT_NONE;
+            }
+        }
+        g_prev_buttons = raw_buttons;
+        return;
+    }
 
     /* Joystick axes (devId=1, matching Bladeslinger mainData InputManager):
      *   axis 0 = Horizontal (Left Stick X)
@@ -237,9 +304,15 @@ void input_vita_poll_and_inject(jobject player) {
     } else {
         int n = (td.reportNum > 4) ? 4 : (int)td.reportNum;
         for (int i = 0; i < n; i++) {
+            float nx = ((float)td.report[i].x - g_touch_min_x) / g_touch_span_x;
+            float ny = ((float)td.report[i].y - g_touch_min_y) / g_touch_span_y;
+            if (nx < 0.0f) nx = 0.0f;
+            if (nx > 1.0f) nx = 1.0f;
+            if (ny < 0.0f) ny = 0.0f;
+            if (ny > 1.0f) ny = 1.0f;
             cur_active[i] = 1;
-            cur_x[i] = ((float)td.report[i].x / 1920.0f) * 960.0f;
-            cur_y[i] = ((float)td.report[i].y / 1088.0f) * 544.0f;
+            cur_x[i] = nx * 960.0f;
+            cur_y[i] = ny * 544.0f;
         }
     }
     for (int i = 0; i < 4; i++) {

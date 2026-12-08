@@ -1,4 +1,5 @@
 #include "reimpl/vita_overlay.h"
+#include "reimpl/egl_shim.h"
 #include "reimpl/logger.h"
 
 #include <ctype.h>
@@ -7,7 +8,7 @@
 
 #define OVL_SCREEN_W 960.0f
 #define OVL_SCREEN_H 544.0f
-#define OVL_MAX_VERTS 16384
+#define OVL_MAX_VERTS 49152
 
 typedef struct {
     float   x, y, z, w;
@@ -155,6 +156,27 @@ static void ovl_flush(void) {
     if (prev_scis)  glEnable(GL_SCISSOR_TEST);
     if (!prev_blend) glDisable(GL_BLEND);
     g_nverts = 0;
+    egl_shim_invalidate_gl_state();
+}
+
+void vita_overlay_draw_fatal_error(const char *headline, const char *line1,
+                                   const char *line2, const char *line3) {
+    vita_overlay_init();
+    if (!g_ovl_ready) return;
+    glClearColor(0.08f, 0.02f, 0.02f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    g_nverts = 0;
+    ovl_rect(78.0f, 88.0f, 804.0f, 368.0f, 220, 75, 55, 255);
+    ovl_rect(82.0f, 92.0f, 796.0f, 360.0f, 20, 12, 12, 250);
+    ovl_rect(82.0f, 92.0f, 796.0f, 48.0f, 110, 24, 20, 255);
+    ovl_text(104.0f, 106.0f, 2.6f, headline ? headline : "STARTUP ERROR", 255, 220, 120, 255);
+    if (line1) ovl_text(104.0f, 174.0f, 2.0f, line1, 245, 240, 235, 255);
+    if (line2) ovl_text(104.0f, 220.0f, 1.8f, line2, 220, 205, 185, 255);
+    if (line3) ovl_text(104.0f, 264.0f, 1.8f, line3, 220, 205, 185, 255);
+    ovl_text(104.0f, 344.0f, 1.7f, "LOG: UX0:DATA/BLADESLINGER/BOOT.LOG", 165, 155, 145, 255);
+    ovl_text(104.0f, 404.0f, 2.0f, "PRESS CROSS (X) OR START TO EXIT", 255, 195, 85, 255);
+    ovl_flush();
+    vglSwapBuffers(GL_FALSE);
 }
 
 void vita_overlay_draw_boot_progress(float progress, const char *title, const char *subtitle) {
@@ -188,5 +210,91 @@ void vita_overlay_draw_hud(float fps, float avg_ms, float max_ms,
     ovl_rect(8.0f, 8.0f, 430.0f, 44.0f, 0, 0, 0, 180);
     ovl_text(14.0f, 14.0f, 1.5f, l1, 100, 255, 140, 255);
     ovl_text(14.0f, 32.0f, 1.5f, l2, 230, 210, 110, 255);
+    ovl_flush();
+}
+
+void vita_overlay_draw_trainer(const char **tab_names, int tab_count, int active_tab,
+                               const char **item_labels, const char **item_vals,
+                               const int *item_on, int item_count,
+                               int selected_idx, const char *status_msg) {
+    if (!g_ovl_ready) vita_overlay_init();
+    if (!g_ovl_ready) return;
+
+    const float px = 120.0f, py = 62.0f, pw = 720.0f, ph = 420.0f;
+    g_nverts = 0;
+
+    /* Subtle full-screen dim + main Western dark panel with gold frame */
+    ovl_rect(0.0f, 0.0f, OVL_SCREEN_W, OVL_SCREEN_H, 0, 0, 0, 110);
+    ovl_rect(px - 2.0f, py - 2.0f, pw + 4.0f, ph + 4.0f, 225, 165, 65, 240);
+    ovl_rect(px, py, pw, ph, 16, 13, 12, 235);
+
+    /* Title header bar */
+    ovl_rect(px, py, pw, 42.0f, 36, 24, 18, 250);
+    ovl_rect(px, py + 41.0f, pw, 2.0f, 225, 165, 65, 220);
+    ovl_text(px + 18.0f, py + 11.0f, 2.5f, "BLADESLINGER TRAINER", 245, 185, 75, 255);
+    ovl_text(px + pw - 196.0f, py + 15.0f, 1.5f, "PS VITA BSLG00001", 185, 155, 125, 255);
+
+    /* Tab bar (4 tabs across width) */
+    const float ty = py + 50.0f;
+    const float th = 32.0f;
+    float tw = (tab_count > 0) ? ((pw - 24.0f) / (float)tab_count) : (pw - 24.0f);
+    for (int t = 0; t < tab_count; t++) {
+        float tx = px + 12.0f + (float)t * tw;
+        int act = (t == active_tab);
+        if (act) {
+            ovl_rect(tx + 2.0f, ty, tw - 4.0f, th, 210, 135, 42, 245);
+            ovl_rect(tx + 2.0f, ty + th - 3.0f, tw - 4.0f, 3.0f, 255, 225, 120, 255);
+        } else {
+            ovl_rect(tx + 2.0f, ty, tw - 4.0f, th, 38, 30, 26, 220);
+        }
+        const char *tn = tab_names[t] ? tab_names[t] : "";
+        float text_w = (float)strlen(tn) * 6.0f * 1.8f;
+        float text_x = tx + (tw - text_w) * 0.5f;
+        if (text_x < tx + 6.0f) text_x = tx + 6.0f;
+        ovl_text(text_x, ty + 9.0f, 1.8f, tn,
+                 act ? 18 : 210, act ? 14 : 185, act ? 10 : 155, 255);
+    }
+
+    /* Item rows */
+    const float ry0 = ty + th + 14.0f;
+    const float rh  = 40.0f;
+    for (int i = 0; i < item_count; i++) {
+        float ry = ry0 + (float)i * (rh + 4.0f);
+        int sel = (i == selected_idx);
+        if (sel) {
+            ovl_rect(px + 14.0f, ry, pw - 28.0f, rh, 72, 48, 24, 240);
+            ovl_rect(px + 14.0f, ry, 5.0f, rh, 250, 190, 70, 255);
+        } else {
+            ovl_rect(px + 14.0f, ry, pw - 28.0f, rh, 28, 23, 21, 195);
+        }
+
+        const char *lbl = item_labels[i] ? item_labels[i] : "";
+        const char *val = item_vals[i] ? item_vals[i] : "";
+        int on = item_on ? item_on[i] : 0;
+
+        if (sel) {
+            ovl_text(px + 26.0f, ry + 13.0f, 2.0f, ">", 255, 210, 90, 255);
+        }
+        ovl_text(px + 46.0f, ry + 13.0f, 2.0f, lbl,
+                 sel ? 255 : 225, sel ? 245 : 215, sel ? 225 : 200, 255);
+
+        float val_w = (float)strlen(val) * 6.0f * 2.0f;
+        float val_x = px + pw - 28.0f - val_w;
+        uint8_t vr = on ? 100 : (sel ? 250 : 175);
+        uint8_t vg = on ? 245 : (sel ? 195 : 155);
+        uint8_t vb = on ? 130 : (sel ? 85  : 140);
+        ovl_text(val_x, ry + 13.0f, 2.0f, val, vr, vg, vb, 255);
+    }
+
+    /* Footer status bar + key legend */
+    const float fy = py + ph - 58.0f;
+    ovl_rect(px + 14.0f, fy, pw - 28.0f, 2.0f, 120, 88, 48, 200);
+    if (status_msg && status_msg[0]) {
+        ovl_text(px + 18.0f, fy + 9.0f, 1.7f, status_msg, 120, 240, 150, 255);
+    }
+    ovl_text(px + 18.0f, fy + 32.0f, 1.5f,
+             "L/R:TAB  UP/DN:MOVE  X/LT/RT:SET  O/L+R+SEL:CLOSE",
+             195, 175, 145, 255);
+
     ovl_flush();
 }

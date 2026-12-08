@@ -93,6 +93,10 @@ static const char *g_dlerror_msg = NULL;
 #define DL_HANDLE_EGL   ((void *)0x1002)
 #define DL_HANDLE_LIBC  ((void *)0x1003)
 
+#define DL_NEG_CACHE_MAX 32
+static char g_dl_neg_cache[DL_NEG_CACHE_MAX][256];
+static int  g_dl_neg_count = 0;
+
 void *bionic_dlopen(const char *filename, int flag) {
     (void)flag;
     g_dlerror_msg = NULL;
@@ -102,6 +106,16 @@ void *bionic_dlopen(const char *filename, int flag) {
     if (strstr(filename, "GLES")) return DL_HANDLE_GLES;
     if (strstr(filename, "EGL"))  return DL_HANDLE_EGL;
     if (strstr(filename, "libc") || strstr(filename, "libm") || strstr(filename, "libz")) return DL_HANDLE_LIBC;
+    for (int i = 0; i < g_dl_neg_count; i++) {
+        if (strcmp(g_dl_neg_cache[i], filename) == 0) {
+            g_dlerror_msg = "library not found";
+            return NULL;
+        }
+    }
+    if (g_dl_neg_count < DL_NEG_CACHE_MAX) {
+        snprintf(g_dl_neg_cache[g_dl_neg_count], sizeof(g_dl_neg_cache[0]), "%s", filename);
+        g_dl_neg_count++;
+    }
     LOGW("[DL] dlopen(\"%s\") -> NULL", filename);
     g_dlerror_msg = "library not found";
     return NULL;

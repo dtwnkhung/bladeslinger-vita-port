@@ -52,7 +52,8 @@ Tested with *Bladeslinger* Android v1.5.2 (`com.kerosenegames.bsep1free`, Unity 
 
 ### 1. Required Plugins
 
-Install [kubridge](https://github.com/bythos14/kubridge/releases) (v0.3+) and
+Install [kubridge](https://github.com/bythos14/kubridge/releases) (**v0.3.1_hotfix**
+by `bythos14` — older v0.1 releases lack `kuKernelMemProtect` and ARM `SWP` support) and
 [FdFix](https://github.com/TheOfficialFloW/FdFix/releases): copy `kubridge.skprx`
 and `fd_fix.skprx` to `ur0:tai/`, then add them to `ur0:tai/config.txt` under `*KERNEL`:
 
@@ -62,8 +63,14 @@ ur0:tai/kubridge.skprx
 ur0:tai/fd_fix.skprx
 ```
 
-**Note:** Do **not** install `fd_fix.skprx` if you are already using `rePatch` (rePatch
-already includes the fd fix).
+**Firmware & Plugin Notes:**
+- `kuKernelMemProtect` in `kubridge v0.3.1_hotfix` uses SceSysmem offsets for PS Vita
+  firmware **3.60 and 3.65** (recommended). Other firmwares are unverified and may fail
+  RWX protection at boot; the loader checks weak `kubridge` imports on startup and
+  displays an on-screen error instead of crashing silently if `kubridge` is missing or
+  outdated.
+- Do **not** install `fd_fix.skprx` if you are already using `rePatch` (rePatch already
+  includes the fd fix).
 
 Reboot your PS Vita after editing `ur0:tai/config.txt` so the plugins take effect.
 
@@ -147,8 +154,19 @@ control scheme calibrated for `960x544` 2-Hand Traditional Mode (zero modificati
 | Start | Pause / Back |
 | Select | Inventory / Spirit Cards |
 | Front Touchscreen | Full 4-finger touch UI (menus, Spirit Cards, QTE sigils) |
-| L + R + Select | Toggle live FPS / RAM / VRAM / Mono HUD overlay |
+| L + R + Select | Open / Close **In-Game Trainer** (Combat, Gear, World Warp, QoL & Perf HUD) |
 | Select + Start | Clean exit (flushes `PlayerPrefs` and closes audio) |
+
+### In-Game Trainer (`L + R + Select`)
+
+Press **`L + R + Select`** at any time to open the 4-tab overlay menu (`L`/`R` switch tabs,
+`D-Pad Up/Down` select, `X` or `D-Pad Left/Right` toggle/cycle, `O` or `L+R+Select` close):
+
+- **Combat:** God Mode, Infinite Spirit, One-Hit Kill, Max Combo Streak, Full Heal Now, Kill All Enemies
+- **Gear:** +100,000 Gold, +50 Spirit Stones, Unlock All Upgrades, Unlock All Spirit Cards, Unlock All Store Items
+- **World:** Unlock All 6 Chapters & Difficulties, Unlock Horde Arena, Scene/Boss Warp (Ch.1–6, Barman, Sheriff, Horde, Main Menu)
+- **QoL / HUD:** Auto-Pass Demon Barrier QTE (`alwaysPassGestures`), Move Speed (`1.0x`/`1.5x`/`2.0x`), Game Speed (`0.5x`–`2.0x`), Show FPS/RAM/VRAM/Mono HUD, **FPS Cap (`60 FPS` vsync / `30 FPS` 2-VBlank lock)**
+- *Optional boot override:* Create `ux0:data/bladeslinger/fps_cap.txt` containing `30` to boot directly into the 2-VBlank **30 FPS** lock for steadier frame pacing on real PS Vita hardware.
 
 ## Technical Highlights & Optimizations
 
@@ -160,9 +178,15 @@ control scheme calibrated for `960x544` 2-Hand Traditional Mode (zero modificati
   1-bone skinning — cutting per-frame FBO switches from `2–4 → 0` and lifting heavy-scene
   FPS by `+45%` to `+322%` on Vita3K while preserving native `960×544` resolution, fog,
   weapon trails, light probes, and gameplay clarity. Paired with **FP16 USSE2** shader
-  precision (`use_fastmath`/`use_fastprecision`/`use_fastint`), redundant GL state/FBO
-  filtering, and right-sized memory pools (`192 MB` Newlib heap / `48 MB` Mono RWX /
-  `28 MB` vitaGL RAM / `64 MB` CDRAM / `12 MB` PHYCONT).
+  precision (`use_fastmath`/`use_fastprecision`/`use_fastint`), an **expanded GLES 2.0
+  state filter** (`glUseProgram`, `glActiveTexture`, `glBindTexture` across 16 units,
+  `glEnable`/`glDisable`, `glDepthMask`/`glDepthFunc`, `glBlendFunc[Separate]`,
+  `glColorMask`, `glCullFace`/`glFrontFace`, `glViewport`/`glScissor`, `glBindBuffer`,
+  `glBindFramebuffer`, vertex attribs — eliminating `14%–18%` of redundant GL calls per
+  frame in 3D scenes), a `glDrawArrays` > `49,152`-vertex chunking guard, an optional
+  **2-VBlank 30 FPS lock** (`sceDisplayGetVcount` + `sceDisplayWaitVblankStart`), and
+  right-sized memory pools (`192 MB` Newlib heap / `4 MB` SceLibc heap / `48 MB` Mono RWX
+  / `28 MB` vitaGL RAM / `64 MB` CDRAM / `12 MB` PHYCONT).
 - **Mono 2.6.5 JIT & Cooperative Boehm GC Runtime:** Dedicated **48 MB contiguous RWX
   arena** (`kuKernelMemProtect`, observed peak `13–15 MB`) with `MAP_FIXED` support,
   `kuKernelFlushCaches` I-cache flush hook, `MONO_DEBUG=explicit-null-checks` (avoiding
@@ -176,19 +200,29 @@ control scheme calibrated for `960x544` 2-Hand Traditional Mode (zero modificati
 - **Static-Batch EBO & CPU-Index Rebaser:** Rebases Unity 3.5.7 high-index static batches
   (up to 65K vertices) down to 0-based vertex offsets with an LRU rebased-EBO cache to
   prevent GXM vertex ring overflow and preserve full level geometry.
-- **Single-`SceUID` OBB VFS & Save Integrity:** Shares one `SceUID` file handle across up
-  to 512 virtual cursors backed by a 16×64 KB LRU cache (staying well within PS Vita's
-  open-FD limit even when Unity opens 192 concurrent OBB streams), plus atomic `O_TRUNC`
-  file replacement, unified Unix-epoch timed waits, and an infinite thread-safe
-  `xorshift64*` virtual `/dev/urandom` device so encrypted AES-CBC saves never hit EOF.
-- **Native FMOD Audio Thread:** Dedicated `USER_2` thread streaming 24 kHz stereo S16LE
-  PCM directly from Unity's `FMODAudioDevice` to `sceAudioOut`.
+- **Single-`SceUID` `sceIoPread` OBB VFS & Save Integrity:** Shares one `SceUID` file
+  handle across up to 512 virtual cursors backed by a **24×64 KB (1.5 MB) LRU cache**
+  using single-syscall `sceIoPread` (halving SD-card seek+read syscalls and staying well
+  within PS Vita's open-FD limit even when Unity opens 192 concurrent OBB streams), plus
+  negative `dlopen` caching, atomic `O_TRUNC` file replacement, unified Unix-epoch timed
+  waits, and an infinite thread-safe `xorshift64*` virtual `/dev/urandom` device so
+  encrypted AES-CBC saves never hit EOF.
+- **Double-Buffered Native FMOD Audio & Real-Hardware Hardening:** Dedicated `USER_2`
+  thread at raised priority (`0x100000F0`) streaming 24 kHz stereo S16LE PCM through
+  **2×64-byte-aligned ping-pong buffers** to `sceAudioOutOutput`; boot-time preflight
+  checking `kubridge v0.2+` weak stubs and required data files with a readable on-screen
+  error screen; `SCE_CTRL_INTERCEPTED` PS-overlay input guard, `sceTouchGetPanelInfo`
+  active touch calibration, and periodic `sceKernelPowerTick` auto-suspend inhibit.
 
 ## Known Issues & Limitations (Alpha)
 
 - **Real PS Vita hardware testing pending:** All 25 scenes have been verified on Vita3K,
-  but real PCH-1000/2000 hardware validation (including `ScePower` sleep/resume and cold
-  SGX543MP4+ shader compilation) has not yet been completed.
+  but real PCH-1000/2000 hardware validation has not yet been completed. Community testers
+  on real PS Vita hardware should verify: (1) cold launch & `.gxp` shader compilation via
+  `libshacccg.suprx`, (2) audio crackle-free playback & sleep/resume (`ScePower` suspend),
+  (3) 60 FPS vs 30 FPS (`L+R+Select` → `QOL/HUD` → `FPS CAP`) stability in `Chapter2_Cavern`
+  & `HordeMode_Arena`, (4) encrypted save persistence after reboot, and (5) PS-button
+  LiveArea overlay suspend/resume.
 - **First-load shader compilation hitches:** Entering a scene for the first time compiles
   its shaders via `libshacccg.suprx` and caches `.gxp` binaries to
   `ux0:data/bladeslinger/shader_cache/v5/`; subsequent visits load directly from cache.

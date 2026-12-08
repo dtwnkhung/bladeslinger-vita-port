@@ -28,9 +28,9 @@ if(BSLG_TEST_HARNESS)
   add_definitions(-DBSLG_TEST_HARNESS=1)
 endif()
 
-set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wl,-q -ffunction-sections -fdata-sections -std=gnu11 -O3 -mtune=cortex-a9 -mfpu=neon -g -Wall -Wno-unused-function -Wno-unused-parameter -Wno-pointer-sign -Wno-incompatible-pointer-types")
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wl,-q -ffunction-sections -fdata-sections -std=gnu++17 -O3 -mtune=cortex-a9 -mfpu=neon -g -fno-exceptions -Wno-write-strings -Wno-psabi")
-set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,-q -Wl,--gc-sections -Wl,--wrap=memcpy,--wrap=memmove,--wrap=memset -Wl,--defsym=__sce_headroom=0x10000")
+set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wl,-q -ffunction-sections -fdata-sections -ffp-contract=off -std=gnu11 -O3 -mtune=cortex-a9 -mfpu=neon -g -Wall -Wno-unused-function -Wno-unused-parameter -Wno-pointer-sign -Wno-incompatible-pointer-types")
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wl,-q -ffunction-sections -fdata-sections -ffp-contract=off -std=gnu++17 -O3 -mtune=cortex-a9 -mfpu=neon -g -fno-exceptions -Wno-write-strings -Wno-psabi")
+set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,-q -Wl,--gc-sections -Wl,-z,max-page-size=0x10000 -Wl,--wrap=memcpy,--wrap=memmove,--wrap=memset -Wl,--defsym=__sce_headroom=0x10000")
 
 set(KUBRIDGE_STUB "${CMAKE_SOURCE_DIR}/third_party/kubridge/libkubridge_stub_weak.a")
 if(NOT EXISTS "${KUBRIDGE_STUB}")
@@ -53,6 +53,7 @@ add_executable(${PROJECT_NAME}
   src/reimpl/input_vita.c
   src/reimpl/prefs_store.c
   src/reimpl/vita_overlay.c
+  src/reimpl/trainer_vita.c
   src/reimpl/test_harness.c
   src/reimpl/dynlib.c
   src/jni/unity_jni.c

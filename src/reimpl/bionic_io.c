@@ -40,7 +40,7 @@
 #define VFS_DEVNULL_FD_BASE  832
 #define MAX_DEVNULL_FDS       16
 #define MAX_OBB_BACKINGS       4
-#define OBB_CACHE_SLOTS       16
+#define OBB_CACHE_SLOTS       24
 #define OBB_CACHE_SZ         (64u * 1024u)
 
 typedef struct {
@@ -560,13 +560,9 @@ ssize_t bionic_read(int fd, void *buf, size_t count) {
                 }
                 if (vic) {
                     int64_t aligned = of->pos & ~4095LL;
-                    if (bk->phys_pos != aligned) {
-                        sceIoLseek(bk->sce_fd, (SceOff)aligned, SCE_SEEK_SET);
-                        bk->phys_pos = aligned;
-                    }
-                    int rd = sceIoRead(bk->sce_fd, vic->data, OBB_CACHE_SZ);
+                    int rd = sceIoPread(bk->sce_fd, vic->data, OBB_CACHE_SZ, (SceOff)aligned);
                     if (rd <= 0) break;
-                    bk->phys_pos += rd;
+                    bk->phys_pos = aligned + rd;
                     vic->off   = aligned;
                     vic->len   = (size_t)rd;
                     vic->stamp = ++bk->lru_clock;
@@ -583,15 +579,11 @@ ssize_t bionic_read(int fd, void *buf, size_t count) {
                 }
             }
 
-            /* 2. Direct large read */
-            if (bk->phys_pos != of->pos) {
-                sceIoLseek(bk->sce_fd, (SceOff)of->pos, SCE_SEEK_SET);
-                bk->phys_pos = of->pos;
-            }
-            int rd = sceIoRead(bk->sce_fd, dst + total, (SceSize)rem);
+            /* 2. Direct large read (single-syscall sceIoPread) */
+            int rd = sceIoPread(bk->sce_fd, dst + total, (SceSize)rem, (SceOff)of->pos);
             if (rd <= 0) break;
             of->pos      += rd;
-            bk->phys_pos += rd;
+            bk->phys_pos  = of->pos;
             total        += (size_t)rd;
         }
         io_unlock();

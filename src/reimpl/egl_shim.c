@@ -12,6 +12,7 @@
 #include "reimpl/dynlib.h"
 #include "reimpl/mono_gc_vita.h"
 #include "reimpl/vita_overlay.h"
+#include "reimpl/trainer_vita.h"
 #include "reimpl/test_harness.h"
 #include "reimpl/logger.h"
 
@@ -19,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <psp2/display.h>
 #include <psp2/kernel/clib.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/sysmem.h>
@@ -29,6 +31,9 @@
 
 static int      g_vgl_inited   = 0;
 static volatile int g_show_hud = 0;
+static volatile int g_fps_cap  = 60; /* 60 = native vsync (1 vblank), 30 = solid 30 FPS (2 vblanks) */
+static int      g_last_vcount  = 0;
+static int      g_last_vc_valid = 0;
 
 /* Telemetry counters */
 static uint32_t g_frame_count       = 0;
@@ -64,11 +69,99 @@ static uint32_t g_tex_upload_kb     = 0;
 
 /* Track bound FBO & attachments to guard depth-only shadow-map FBOs */
 static GLuint g_cur_fbo = 0;
+static uint8_t g_cur_fbo_valid = 0;
 static GLuint g_dummy_color_tex = 0;
+
+/* --------------------------------------------------------------------------
+ * Expanded GLES 2.0 State Filter (deduplicates redundant GL -> vitaGL/GXM
+ * state changes; invalidated after vita_overlay draws and resource deletes).
+ * -------------------------------------------------------------------------- */
+#define SF_MAX_TEX_UNITS 16
+#define SF_CAP_COUNT      6
+
+static uint8_t   g_sf_prog_valid = 0;
+static GLuint    g_sf_prog = 0;
+static uint8_t   g_sf_active_tex_valid = 0;
+static uint32_t  g_sf_active_tex_unit = 0;
+static uint8_t   g_sf_tex2d_valid[SF_MAX_TEX_UNITS];
+static GLuint    g_sf_tex2d[SF_MAX_TEX_UNITS];
+static uint8_t   g_sf_texcube_valid[SF_MAX_TEX_UNITS];
+static GLuint    g_sf_texcube[SF_MAX_TEX_UNITS];
+static uint8_t   g_sf_cap_valid[SF_CAP_COUNT];
+static uint8_t   g_sf_cap_val[SF_CAP_COUNT];
+static uint8_t   g_sf_depth_mask_valid = 0;
+static GLboolean g_sf_depth_mask = GL_TRUE;
+static uint8_t   g_sf_depth_func_valid = 0;
+static GLenum    g_sf_depth_func = GL_LESS;
+static uint8_t   g_sf_blend_valid = 0;
+static GLenum    g_sf_blend_sr = GL_ONE, g_sf_blend_dr = GL_ZERO;
+static GLenum    g_sf_blend_sa = GL_ONE, g_sf_blend_da = GL_ZERO;
+static uint8_t   g_sf_cmask_valid = 0;
+static GLboolean g_sf_cmask_r = GL_TRUE, g_sf_cmask_g = GL_TRUE;
+static GLboolean g_sf_cmask_b = GL_TRUE, g_sf_cmask_a = GL_TRUE;
+static uint8_t   g_sf_cull_valid = 0;
+static GLenum    g_sf_cull_mode = GL_BACK;
+static uint8_t   g_sf_front_valid = 0;
+static GLenum    g_sf_front_mode = GL_CCW;
+static uint8_t   g_sf_vp_valid = 0;
+static GLint     g_sf_vp[4] = {0, 0, 0, 0};
+static uint8_t   g_sf_scis_valid = 0;
+static GLint     g_sf_scis[4] = {0, 0, 0, 0};
+static uint8_t   g_bound_vbo_valid = 0;
+static uint8_t   g_bound_ebo_valid = 0;
+static uint32_t  g_attrib_en_valid_mask = 0;
+static uint32_t  g_sf_total = 0;
+static uint32_t  g_sf_skipped = 0;
+
+void egl_shim_invalidate_gl_state(void) {
+    g_sf_prog_valid = 0;
+    g_sf_active_tex_valid = 0;
+    memset(g_sf_tex2d_valid, 0, sizeof(g_sf_tex2d_valid));
+    memset(g_sf_texcube_valid, 0, sizeof(g_sf_texcube_valid));
+    memset(g_sf_cap_valid, 0, sizeof(g_sf_cap_valid));
+    g_sf_depth_mask_valid = 0;
+    g_sf_depth_func_valid = 0;
+    g_sf_blend_valid = 0;
+    g_sf_cmask_valid = 0;
+    g_sf_cull_valid = 0;
+    g_sf_front_valid = 0;
+    g_sf_vp_valid = 0;
+    g_sf_scis_valid = 0;
+    g_cur_fbo_valid = 0;
+    g_bound_vbo_valid = 0;
+    g_bound_ebo_valid = 0;
+    g_attrib_en_valid_mask = 0;
+}
+
+static inline int sf_cap_slot(GLenum cap) {
+    switch (cap) {
+        case GL_BLEND:               return 0;
+        case GL_DEPTH_TEST:          return 1;
+        case GL_CULL_FACE:           return 2;
+        case GL_SCISSOR_TEST:        return 3;
+        case GL_POLYGON_OFFSET_FILL: return 4;
+        case 0x0BD0: /* GL_DITHER */ return 5;
+        default:                     return -1;
+    }
+}
+
+void egl_shim_set_fps_cap(int fps) {
+    g_fps_cap = (fps == 30) ? 30 : 60;
+    g_last_vc_valid = 0;
+    LOGI("[VGL] FPS cap set to %d FPS", g_fps_cap);
+}
+
+int egl_shim_get_fps_cap(void) {
+    return g_fps_cap;
+}
 
 void egl_shim_toggle_hud(void) {
     g_show_hud = !g_show_hud;
     LOGI("[HUD] Performance overlay %s", g_show_hud ? "ON" : "OFF");
+}
+
+int egl_shim_get_hud(void) {
+    return g_show_hud;
 }
 
 void egl_shim_ensure_vgl_init(void) {
@@ -90,13 +183,25 @@ void egl_shim_ensure_vgl_init(void) {
         0,
         SCE_GXM_MULTISAMPLE_NONE
     );
+    vglWaitVblankStart(GL_TRUE);
     glHint(GL_TEXTURE_COMPRESSION_HINT, GL_NICEST);
     vita_overlay_set_viewport(DISP_W, DISP_H);
+    egl_shim_invalidate_gl_state();
+
+    /* Optional runtime FPS cap override via ux0:data/bladeslinger/fps_cap.txt (30 or 60) */
+    FILE *fc = fopen(DATA_PATH "fps_cap.txt", "rb");
+    if (fc) {
+        int val = 60;
+        if (fscanf(fc, "%d", &val) == 1 && val == 30) {
+            g_fps_cap = 30;
+        }
+        fclose(fc);
+    }
 
     g_win_start_us = sceKernelGetProcessTimeWide();
     g_last_swap_us = g_win_start_us;
-    LOGI("[VGL] vitaGL initialized (%dx%d, raw renderer=\"%s\")",
-         DISP_W, DISP_H, (const char *)glGetString(GL_RENDERER));
+    LOGI("[VGL] vitaGL initialized (%dx%d, vsync=ON, fps_cap=%d, raw renderer=\"%s\")",
+         DISP_W, DISP_H, g_fps_cap, (const char *)glGetString(GL_RENDERER));
 }
 
 void egl_shim_boot_progress(float progress, const char *title, const char *subtitle) {
@@ -105,29 +210,49 @@ void egl_shim_boot_progress(float progress, const char *title, const char *subti
 }
 
 void egl_shim_swap_buffers(void) {
-    uint64_t now = sceKernelGetProcessTimeWide();
-    uint64_t dt = (now > g_last_swap_us) ? (now - g_last_swap_us) : 0ULL;
-    g_last_swap_us = now;
-
-    if (dt > g_win_max_frame_us) g_win_max_frame_us = dt;
-    g_win_frames++;
-    g_win_draws_sum += g_draws_this_frame;
-    g_win_tris_sum  += g_tris_this_frame;
-    g_win_fbo_sw_sum += g_fbo_sw_this_frame;
-    g_last_draws = g_draws_this_frame;
-    g_draws_this_frame = 0;
-    g_tris_this_frame  = 0;
-    g_fbo_sw_this_frame = 0;
-    g_frame_count++;
-
     if (g_show_hud) {
         vita_overlay_draw_hud(g_last_fps, g_last_avg_ms, g_last_max_ms,
                               g_last_free_ram_mb, g_last_free_vram_mb,
                               g_last_mono_mb, g_last_draws);
     }
+    trainer_vita_draw_overlay();
 
-    test_harness_on_frame_presented(g_frame_count, g_last_fps, g_last_avg_ms, (float)dt / 1000.0f);
+    /* Solid 30 FPS cap (VitaKotor2 2-VBlank pattern): ensure at least 2 hardware 60 Hz
+     * vblanks elapse between presents (exact 30.0 FPS / 33.33 ms, zero busy-wait CPU burn,
+     * and zero wait whenever a heavy frame already spanned >= 2 vblanks). */
+    if (g_fps_cap == 30 && g_last_vc_valid) {
+        for (int tries = 0; tries < 2; tries++) {
+            int delta = sceDisplayGetVcount() - g_last_vcount;
+            if (delta >= 2 || delta < 0) break;
+            sceDisplayWaitVblankStart();
+        }
+    }
+
+    uint32_t draws_cur = g_draws_this_frame;
+    uint32_t tris_cur  = g_tris_this_frame;
+    uint32_t fbo_cur   = g_fbo_sw_this_frame;
+    g_last_draws = draws_cur;
+    g_draws_this_frame = 0;
+    g_tris_this_frame  = 0;
+    g_fbo_sw_this_frame = 0;
+    g_frame_count++;
+
+    test_harness_on_frame_presented(g_frame_count, g_last_fps, g_last_avg_ms,
+                                    (float)((sceKernelGetProcessTimeWide() > g_last_swap_us)
+                                            ? (sceKernelGetProcessTimeWide() - g_last_swap_us) : 0ULL) / 1000.0f);
     vglSwapBuffers(GL_FALSE);
+
+    uint64_t now = sceKernelGetProcessTimeWide();
+    g_last_vcount = sceDisplayGetVcount();
+    g_last_vc_valid = 1;
+    uint64_t dt = (now > g_last_swap_us) ? (now - g_last_swap_us) : 0ULL;
+    g_last_swap_us = now;
+
+    if (dt > g_win_max_frame_us) g_win_max_frame_us = dt;
+    g_win_frames++;
+    g_win_draws_sum += draws_cur;
+    g_win_tris_sum  += tris_cur;
+    g_win_fbo_sw_sum += fbo_cur;
 
     uint64_t win_us = (now > g_win_start_us) ? (now - g_win_start_us) : 0ULL;
     if (win_us >= 2000000ULL && g_win_frames > 0) {
@@ -138,24 +263,23 @@ void egl_shim_swap_buffers(void) {
         uint32_t avg_draws = g_win_draws_sum / g_win_frames;
         uint32_t avg_tris  = (uint32_t)(g_win_tris_sum / g_win_frames);
         uint32_t avg_fbo   = g_win_fbo_sw_sum / g_win_frames;
+        uint32_t sf_pct    = g_sf_total ? (uint32_t)((uint64_t)g_sf_skipped * 100ULL / (uint64_t)g_sf_total) : 0u;
 
         SceKernelFreeMemorySizeInfo mi;
         memset(&mi, 0, sizeof(mi));
         mi.size = sizeof(mi);
         sceKernelGetFreeMemorySize(&mi);
         g_last_free_ram_mb  = (uint32_t)(mi.size_user / (1024u * 1024u));
-        size_t vgl_vram_b   = vglMemFree(VGL_MEM_VRAM);
-        uint32_t vgl_vram_m = (uint32_t)(vgl_vram_b / (1024u * 1024u));
-        g_last_free_vram_mb = (vgl_vram_m <= 256u) ? vgl_vram_m : (uint32_t)(mi.size_cdram / (1024u * 1024u));
+        g_last_free_vram_mb = (uint32_t)(mi.size_cdram / (1024u * 1024u));
         uint32_t mt = 0, mu = 0, mp = 0;
         mono_gc_vita_get_stats(&mt, &mu, &mp);
         g_last_mono_mb = mu;
 
         struct mallinfo mheap = mallinfo();
         uint32_t heap_mb = (uint32_t)((size_t)mheap.uordblks / (1024u * 1024u));
-        LOGI("[PERF] frame=%u fps=%.1f avg=%.1fms max=%.1fms draws=%u tris=%u fbo=%u lpddr=%uMB vram=%uMB heap=%uMB mono=%u/%uMB(pk=%u) sh=%u/%u lp=%d rb_kb=%u tex_mb=%u atc=%u/%u/%u rb=%u",
+        LOGI("[PERF] frame=%u fps=%.1f avg=%.1fms max=%.1fms draws=%u tris=%u fbo=%u sf=%u%% lpddr=%uMB vram=%uMB heap=%uMB mono=%u/%uMB(pk=%u) sh=%u/%u lp=%d rb_kb=%u tex_mb=%u atc=%u/%u/%u rb=%u",
              (unsigned)g_frame_count, g_last_fps, g_last_avg_ms, g_last_max_ms,
-             (unsigned)avg_draws, (unsigned)avg_tris, (unsigned)avg_fbo,
+             (unsigned)avg_draws, (unsigned)avg_tris, (unsigned)avg_fbo, (unsigned)sf_pct,
              (unsigned)g_last_free_ram_mb, (unsigned)g_last_free_vram_mb, (unsigned)heap_mb,
              (unsigned)mu, (unsigned)mt, (unsigned)mp,
              (unsigned)g_shaders_compiled, (unsigned)g_programs_linked, (int)g_live_programs,
@@ -169,7 +293,178 @@ void egl_shim_swap_buffers(void) {
         g_win_draws_sum    = 0;
         g_win_tris_sum     = 0;
         g_win_fbo_sw_sum   = 0;
+        g_sf_total         = 0;
+        g_sf_skipped       = 0;
     }
+}
+
+/* --------------------------------------------------------------------------
+ * GLES 2.0 / 1.1 State Filter Wrappers
+ * -------------------------------------------------------------------------- */
+void bs_glUseProgram(GLuint program) {
+    g_sf_total++;
+    if (g_sf_prog_valid && g_sf_prog == program) { g_sf_skipped++; return; }
+    g_sf_prog_valid = 1;
+    g_sf_prog = program;
+    glUseProgram(program);
+}
+
+void bs_glActiveTexture(GLenum texture) {
+    g_sf_total++;
+    uint32_t unit = (uint32_t)(texture - GL_TEXTURE0);
+    if (unit < SF_MAX_TEX_UNITS) {
+        if (g_sf_active_tex_valid && g_sf_active_tex_unit == unit) { g_sf_skipped++; return; }
+        g_sf_active_tex_valid = 1;
+        g_sf_active_tex_unit = unit;
+    } else {
+        g_sf_active_tex_valid = 0;
+    }
+    glActiveTexture(texture);
+}
+
+void bs_glBindTexture(GLenum target, GLuint texture) {
+    g_sf_total++;
+    uint32_t unit = g_sf_active_tex_valid ? g_sf_active_tex_unit : 0u;
+    if (g_sf_active_tex_valid && unit < SF_MAX_TEX_UNITS) {
+        if (target == GL_TEXTURE_2D) {
+            if (g_sf_tex2d_valid[unit] && g_sf_tex2d[unit] == texture) { g_sf_skipped++; return; }
+            g_sf_tex2d_valid[unit] = 1;
+            g_sf_tex2d[unit] = texture;
+        } else if (target == GL_TEXTURE_CUBE_MAP) {
+            if (g_sf_texcube_valid[unit] && g_sf_texcube[unit] == texture) { g_sf_skipped++; return; }
+            g_sf_texcube_valid[unit] = 1;
+            g_sf_texcube[unit] = texture;
+        }
+    }
+    glBindTexture(target, texture);
+}
+
+void bs_glEnable(GLenum cap) {
+    g_sf_total++;
+    int slot = sf_cap_slot(cap);
+    if (slot >= 0) {
+        if (g_sf_cap_valid[slot] && g_sf_cap_val[slot] == 1) { g_sf_skipped++; return; }
+        g_sf_cap_valid[slot] = 1;
+        g_sf_cap_val[slot] = 1;
+    }
+    glEnable(cap);
+}
+
+void bs_glDisable(GLenum cap) {
+    g_sf_total++;
+    int slot = sf_cap_slot(cap);
+    if (slot >= 0) {
+        if (g_sf_cap_valid[slot] && g_sf_cap_val[slot] == 0) { g_sf_skipped++; return; }
+        g_sf_cap_valid[slot] = 1;
+        g_sf_cap_val[slot] = 0;
+    }
+    glDisable(cap);
+}
+
+void bs_glDepthMask(GLboolean flag) {
+    g_sf_total++;
+    GLboolean nf = flag ? GL_TRUE : GL_FALSE;
+    if (g_sf_depth_mask_valid && g_sf_depth_mask == nf) { g_sf_skipped++; return; }
+    g_sf_depth_mask_valid = 1;
+    g_sf_depth_mask = nf;
+    glDepthMask(nf);
+}
+
+void bs_glDepthFunc(GLenum func) {
+    g_sf_total++;
+    if (g_sf_depth_func_valid && g_sf_depth_func == func) { g_sf_skipped++; return; }
+    g_sf_depth_func_valid = 1;
+    g_sf_depth_func = func;
+    glDepthFunc(func);
+}
+
+void bs_glBlendFunc(GLenum sfactor, GLenum dfactor) {
+    g_sf_total++;
+    if (g_sf_blend_valid &&
+        g_sf_blend_sr == sfactor && g_sf_blend_dr == dfactor &&
+        g_sf_blend_sa == sfactor && g_sf_blend_da == dfactor) {
+        g_sf_skipped++;
+        return;
+    }
+    g_sf_blend_valid = 1;
+    g_sf_blend_sr = g_sf_blend_sa = sfactor;
+    g_sf_blend_dr = g_sf_blend_da = dfactor;
+    glBlendFunc(sfactor, dfactor);
+}
+
+void bs_glBlendFuncSeparate(GLenum srcRGB, GLenum dstRGB, GLenum srcAlpha, GLenum dstAlpha) {
+    g_sf_total++;
+    if (g_sf_blend_valid &&
+        g_sf_blend_sr == srcRGB && g_sf_blend_dr == dstRGB &&
+        g_sf_blend_sa == srcAlpha && g_sf_blend_da == dstAlpha) {
+        g_sf_skipped++;
+        return;
+    }
+    g_sf_blend_valid = 1;
+    g_sf_blend_sr = srcRGB;
+    g_sf_blend_dr = dstRGB;
+    g_sf_blend_sa = srcAlpha;
+    g_sf_blend_da = dstAlpha;
+    glBlendFuncSeparate(srcRGB, dstRGB, srcAlpha, dstAlpha);
+}
+
+void bs_glColorMask(GLboolean r, GLboolean g, GLboolean b, GLboolean a) {
+    g_sf_total++;
+    GLboolean nr = r ? GL_TRUE : GL_FALSE;
+    GLboolean ng = g ? GL_TRUE : GL_FALSE;
+    GLboolean nb = b ? GL_TRUE : GL_FALSE;
+    GLboolean na = a ? GL_TRUE : GL_FALSE;
+    if (g_sf_cmask_valid &&
+        g_sf_cmask_r == nr && g_sf_cmask_g == ng &&
+        g_sf_cmask_b == nb && g_sf_cmask_a == na) {
+        g_sf_skipped++;
+        return;
+    }
+    g_sf_cmask_valid = 1;
+    g_sf_cmask_r = nr; g_sf_cmask_g = ng; g_sf_cmask_b = nb; g_sf_cmask_a = na;
+    glColorMask(nr, ng, nb, na);
+}
+
+void bs_glCullFace(GLenum mode) {
+    g_sf_total++;
+    if (g_sf_cull_valid && g_sf_cull_mode == mode) { g_sf_skipped++; return; }
+    g_sf_cull_valid = 1;
+    g_sf_cull_mode = mode;
+    glCullFace(mode);
+}
+
+void bs_glFrontFace(GLenum mode) {
+    g_sf_total++;
+    if (g_sf_front_valid && g_sf_front_mode == mode) { g_sf_skipped++; return; }
+    g_sf_front_valid = 1;
+    g_sf_front_mode = mode;
+    glFrontFace(mode);
+}
+
+void bs_glViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
+    g_sf_total++;
+    if (g_sf_vp_valid &&
+        g_sf_vp[0] == x && g_sf_vp[1] == y &&
+        g_sf_vp[2] == (GLint)width && g_sf_vp[3] == (GLint)height) {
+        g_sf_skipped++;
+        return;
+    }
+    g_sf_vp_valid = 1;
+    g_sf_vp[0] = x; g_sf_vp[1] = y; g_sf_vp[2] = (GLint)width; g_sf_vp[3] = (GLint)height;
+    glViewport(x, y, width, height);
+}
+
+void bs_glScissor(GLint x, GLint y, GLsizei width, GLsizei height) {
+    g_sf_total++;
+    if (g_sf_scis_valid &&
+        g_sf_scis[0] == x && g_sf_scis[1] == y &&
+        g_sf_scis[2] == (GLint)width && g_sf_scis[3] == (GLint)height) {
+        g_sf_skipped++;
+        return;
+    }
+    g_sf_scis_valid = 1;
+    g_sf_scis[0] = x; g_sf_scis[1] = y; g_sf_scis[2] = (GLint)width; g_sf_scis[3] = (GLint)height;
+    glScissor(x, y, width, height);
 }
 
 /* --------------------------------------------------------------------------
@@ -465,6 +760,7 @@ void bs_glDeleteProgram(GLuint program) {
         g_prog_attrs[program].vs = 0;
         g_prog_attrs[program].fs = 0;
     }
+    if (g_sf_prog_valid && g_sf_prog == program) g_sf_prog_valid = 0;
     glDeleteProgram(program);
 }
 
@@ -478,6 +774,16 @@ void bs_glDeleteShader(GLuint shader) {
 }
 
 void bs_glDeleteTextures(GLsizei n, const GLuint *textures) {
+    if (textures && n > 0) {
+        for (GLsizei i = 0; i < n; i++) {
+            GLuint t = textures[i];
+            if (!t) continue;
+            for (int u = 0; u < SF_MAX_TEX_UNITS; u++) {
+                if (g_sf_tex2d_valid[u] && g_sf_tex2d[u] == t) g_sf_tex2d_valid[u] = 0;
+                if (g_sf_texcube_valid[u] && g_sf_texcube[u] == t) g_sf_texcube_valid[u] = 0;
+            }
+        }
+    }
     glDeleteTextures(n, textures);
 }
 
@@ -615,11 +921,14 @@ static void flush_rebased_attribs(void) {
 }
 
 void bs_glBindBuffer(GLenum target, GLuint buffer) {
+    g_sf_total++;
     if (target == GL_ARRAY_BUFFER) {
-        if (g_bound_vbo == buffer) return;
+        if (g_bound_vbo_valid && g_bound_vbo == buffer) { g_sf_skipped++; return; }
+        g_bound_vbo_valid = 1;
         g_bound_vbo = buffer;
     } else if (target == GL_ELEMENT_ARRAY_BUFFER) {
-        if (g_bound_ebo == buffer) return;
+        if (g_bound_ebo_valid && g_bound_ebo == buffer) { g_sf_skipped++; return; }
+        g_bound_ebo_valid = 1;
         g_bound_ebo = buffer;
     }
     glBindBuffer(target, buffer);
@@ -630,8 +939,8 @@ void bs_glDeleteBuffers(GLsizei n, const GLuint *buffers) {
         for (GLsizei i = 0; i < n; i++) {
             GLuint b = buffers[i];
             ebo_invalidate(b, 1, 0);
-            if (b == g_bound_vbo) g_bound_vbo = 0;
-            if (b == g_bound_ebo) g_bound_ebo = 0;
+            if (b == g_bound_vbo) { g_bound_vbo = 0; g_bound_vbo_valid = 0; }
+            if (b == g_bound_ebo) { g_bound_ebo = 0; g_bound_ebo_valid = 0; }
             for (int a = 0; a < MAX_TRACKED_ATTRIBS; a++) {
                 if (g_attrib_vbo[a] == b) {
                     g_attrib_vbo[a] = 0;
@@ -659,18 +968,22 @@ void bs_glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const v
 }
 
 void bs_glEnableVertexAttribArray(GLuint index) {
+    g_sf_total++;
     if (index < MAX_TRACKED_ATTRIBS) {
         uint32_t bit = (1u << index);
-        if (g_attrib_en_mask & bit) return;
+        if ((g_attrib_en_valid_mask & bit) && (g_attrib_en_mask & bit)) { g_sf_skipped++; return; }
+        g_attrib_en_valid_mask |= bit;
         g_attrib_en_mask |= bit;
     }
     glEnableVertexAttribArray(index);
 }
 
 void bs_glDisableVertexAttribArray(GLuint index) {
+    g_sf_total++;
     if (index < MAX_TRACKED_ATTRIBS) {
         uint32_t bit = (1u << index);
-        if (!(g_attrib_en_mask & bit)) return;
+        if ((g_attrib_en_valid_mask & bit) && !(g_attrib_en_mask & bit)) { g_sf_skipped++; return; }
+        g_attrib_en_valid_mask |= bit;
         g_attrib_en_mask &= ~bit;
     }
     glDisableVertexAttribArray(index);
@@ -731,6 +1044,7 @@ void bs_glLinkProgram(GLuint program) {
         }
     }
     glLinkProgram(program);
+    if (g_sf_prog_valid && g_sf_prog == program) g_sf_prog_valid = 0;
     GLint ok = 0;
     glGetProgramiv(program, GL_LINK_STATUS, &ok);
     if (ok) {
@@ -1042,6 +1356,18 @@ void bs_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
     if (mode == GL_TRIANGLES && count >= 3) g_tris_this_frame += (uint32_t)(count / 3);
     else if ((mode == GL_TRIANGLE_STRIP || mode == GL_TRIANGLE_FAN) && count >= 3) g_tris_this_frame += (uint32_t)(count - 2);
     flush_rebased_attribs();
+    /* Guard vitaGL's 0xC000 (49,152) internal index-buffer ceiling for non-indexed draws */
+    if (mode == GL_TRIANGLES && count > 49152) {
+        GLint pos = first;
+        GLsizei rem = count;
+        while (rem > 0) {
+            GLsizei chunk = (rem > 49152) ? 49152 : rem;
+            glDrawArrays(GL_TRIANGLES, pos, chunk);
+            pos += chunk;
+            rem -= chunk;
+        }
+        return;
+    }
     glDrawArrays(mode, first, count);
 }
 
@@ -1116,8 +1442,10 @@ void bs_glDeleteFramebuffers(GLsizei n, const GLuint *ids) {
 }
 
 void bs_glBindFramebuffer(GLenum target, GLuint fb) {
-    if (fb == g_cur_fbo) return;
-    g_fbo_sw_this_frame++;
+    g_sf_total++;
+    if (g_cur_fbo_valid && fb == g_cur_fbo) { g_sf_skipped++; return; }
+    if (fb != g_cur_fbo) g_fbo_sw_this_frame++;
+    g_cur_fbo_valid = 1;
     g_cur_fbo = fb;
     g_cur_real_fbo = vfbo_lookup_or_create(fb, __builtin_return_address(0));
     glBindFramebuffer(target, g_cur_real_fbo);

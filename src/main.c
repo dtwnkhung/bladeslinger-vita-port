@@ -23,6 +23,8 @@
 #include "reimpl/mono_gc_vita.h"
 #include "reimpl/prefs_store.h"
 #include "reimpl/test_harness.h"
+#include "reimpl/trainer_vita.h"
+#include "reimpl/vita_overlay.h"
 #include "reimpl/crash_handler.h"
 #include "reimpl/logger.h"
 #include "jni/unity_jni.h"
@@ -31,6 +33,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <kubridge.h>
 #include <psp2/ctrl.h>
 #include <psp2/io/stat.h>
 #include <psp2/kernel/clib.h>
@@ -50,10 +53,98 @@ void *__wrap_memset(void *s, int c, size_t n) { return sceClibMemset(s, c, n); }
  *   vitaGL RAM = 28 MB (+ 64 MB CDRAM + 12 MB PHYCONT), libmono+libunity+stack = 15 MB
  *   -> ~47 MB free USER_RW OS headroom on real Vita (~85 MB on Vita3K) & 48 MB free CDRAM */
 int _newlib_heap_size_user = 192 * 1024 * 1024;
+unsigned int sceLibcHeapSize = 4 * 1024 * 1024;
 unsigned int sceUserMainThreadStackSize = 4 * 1024 * 1024;
+const int sceUserMainThreadPriority = 0x60;
 
 static so_module g_mod_mono;
 static so_module g_mod_unity;
+
+static void show_fatal_and_wait(const char *headline, const char *l1, const char *l2, const char *l3) {
+    LOGE("[FATAL] %s | %s | %s | %s",
+         headline ? headline : "", l1 ? l1 : "", l2 ? l2 : "", l3 ? l3 : "");
+    bs_log_flush();
+    egl_shim_ensure_vgl_init();
+    uint64_t t0 = sceKernelGetProcessTimeWide();
+    uint32_t prev = 0xFFFFFFFFu;
+    for (;;) {
+        vita_overlay_draw_fatal_error(headline, l1, l2, l3);
+        SceCtrlData pad;
+        memset(&pad, 0, sizeof(pad));
+        sceCtrlPeekBufferPositive(0, &pad, 1);
+        uint32_t rising = pad.buttons & ~prev;
+        prev = pad.buttons;
+        if (rising & (SCE_CTRL_CROSS | SCE_CTRL_START)) break;
+#ifdef BSLG_TEST_HARNESS
+        if (sceKernelGetProcessTimeWide() - t0 > 5000000ULL) break;
+#else
+        (void)t0;
+#endif
+        sceKernelDelayThread(16000);
+    }
+}
+
+static int file_exists(const char *path) {
+    SceIoStat st;
+    memset(&st, 0, sizeof(st));
+    return (sceIoGetstat(path, &st) >= 0) && !SCE_S_ISDIR(st.st_mode);
+}
+
+static int check_runtime_preflight(void) {
+    /* 1. Verify kubridge v0.2+ weak stub resolution before calling kuKernelMemProtect.
+     * Unresolved Vita weak stubs retain header 0x00010008 and raw NID at word[2]. */
+    const uint32_t *st_mp = (const uint32_t *)((uintptr_t)kuKernelMemProtect & ~1u);
+    const uint32_t *st_fc = (const uint32_t *)((uintptr_t)kuKernelFlushCaches & ~1u);
+    LOGI("[KU] kuKernelMemProtect stub=0x%08x/0x%08x/0x%08x flush=0x%08x/0x%08x/0x%08x",
+         (unsigned)st_mp[0], (unsigned)st_mp[1], (unsigned)st_mp[2],
+         (unsigned)st_fc[0], (unsigned)st_fc[1], (unsigned)st_fc[2]);
+    if (st_mp[0] == 0x00010008u && st_mp[2] == 0x566d2af1u) {
+        if (st_fc[0] == 0x00010008u && st_fc[2] == 0x38b70744u) {
+            show_fatal_and_wait("KUBRIDGE.SKPRX NOT LOADED",
+                                "KUBRIDGE KERNEL PLUGIN IS MISSING.",
+                                "INSTALL BYTHOS14 KUBRIDGE V0.3.1_HOTFIX",
+                                "UNDER *KERNEL IN UR0:TAI/CONFIG.TXT.");
+        } else {
+            show_fatal_and_wait("KUBRIDGE TOO OLD (V0.1)",
+                                "KUBRIDGE V0.2+ (MEMPROTECT) IS REQUIRED.",
+                                "UPDATE TO BYTHOS14 KUBRIDGE V0.3.1_HOTFIX",
+                                "UNDER *KERNEL IN UR0:TAI/CONFIG.TXT.");
+        }
+        return -1;
+    }
+
+    /* 2. Verify required user-supplied Android v1.5.2 game data files */
+    static const char *kReqFiles[] = {
+        "libmono.so",
+        "libunity.so",
+        "main.29.com.kerosenegames.bsep1free.obb",
+    };
+    for (size_t i = 0; i < sizeof(kReqFiles) / sizeof(kReqFiles[0]); i++) {
+        char full[256];
+        snprintf(full, sizeof(full), DATA_PATH "%s", kReqFiles[i]);
+        if (!file_exists(full)) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "MISSING: %s", kReqFiles[i]);
+            show_fatal_and_wait("MISSING GAME DATA FILES",
+                                msg,
+                                "COPY ANDROID V1.5.2 FILES TO:",
+                                "UX0:DATA/BLADESLINGER/");
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static void log_cpu_census(void) {
+    SceUID thid = sceKernelGetThreadId();
+    int cur_mask = sceKernelGetThreadCpuAffinityMask(thid);
+    int probe_rc = sceKernelChangeThreadCpuAffinityMask(thid, 0x80000);
+    int after_probe = sceKernelGetThreadCpuAffinityMask(thid);
+    int has_4th = (probe_rc >= 0 && (after_probe & 0x80000));
+    sceKernelChangeThreadCpuAffinityMask(thid, SCE_KERNEL_CPU_MASK_USER_0);
+    LOGI("[CPU] main_thid=0x%x mask=0x%x (USER_0) cap_unlocker_4th_core=%s",
+         (unsigned)thid, (unsigned)cur_mask, has_4th ? "AVAILABLE" : "UNAVAILABLE");
+}
 
 static void log_free_mem(const char *stage) {
     SceKernelFreeMemorySizeInfo info;
@@ -89,6 +180,7 @@ int main(int argc, char *argv[]) {
 
     bs_log_init(DATA_PATH "boot.log");
     LOGI("=== Bladeslinger (PS Vita Port BSLG00001) Boot ===");
+    log_cpu_census();
     crash_handler_install();
     test_harness_init();
     log_free_mem("startup");
@@ -96,6 +188,7 @@ int main(int argc, char *argv[]) {
     /* 1. Initialize vitaGL first so CDRAM & GXM pools are reserved cleanly */
     egl_shim_ensure_vgl_init();
     log_free_mem("after_vitaGL");
+    if (check_runtime_preflight() < 0) goto fail;
     egl_shim_boot_progress(0.10f, "INITIALIZING MONO VM ARENA", "48 MB RWX MEMORY");
 
     /* 2. Initialize Mono RWX mmap arena & register main thread for Boehm GC */
@@ -105,18 +198,31 @@ int main(int argc, char *argv[]) {
 
     /* 3. Load libmono.so first (libunity.so depends on it via DT_NEEDED) */
     egl_shim_boot_progress(0.22f, "LOADING ENGINE LIBRARIES", "LIBMONO.SO (3.8 MB)");
-    if (so_file_load(&g_mod_mono, DATA_PATH "libmono.so", 0) < 0) goto fail;
+    if (so_file_load(&g_mod_mono, DATA_PATH "libmono.so", 0) < 0) {
+        show_fatal_and_wait("FAILED TO LOAD LIBMONO.SO",
+                            "VERIFY KUBRIDGE V0.3.1_HOTFIX ON FW 3.60/3.65",
+                            "AND LIBMONO.SO INTEGRITY IN:",
+                            "UX0:DATA/BLADESLINGER/");
+        goto fail;
+    }
     so_relocate(&g_mod_mono);
     dynlib_resolve_module(&g_mod_mono, 1);
     if (so_apply_mono_patches(&g_mod_mono) < 0) goto fail;
     so_flush_caches(&g_mod_mono);
     mono_gc_vita_bind_libmono(&g_mod_mono);
     test_harness_bind_mono(&g_mod_mono);
+    trainer_vita_bind_mono(&g_mod_mono);
     bs_gc_register_thread((int)sceKernelGetThreadId(), pthread_self());
 
     /* 4. Load libunity.so (resolving mono_* from libmono.so + P049 mono_jit_init_version wrap) */
     egl_shim_boot_progress(0.38f, "LOADING ENGINE LIBRARIES", "LIBUNITY.SO (6.8 MB)");
-    if (so_file_load(&g_mod_unity, DATA_PATH "libunity.so", 0) < 0) goto fail;
+    if (so_file_load(&g_mod_unity, DATA_PATH "libunity.so", 0) < 0) {
+        show_fatal_and_wait("FAILED TO LOAD LIBUNITY.SO",
+                            "VERIFY KUBRIDGE V0.3.1_HOTFIX ON FW 3.60/3.65",
+                            "AND LIBUNITY.SO INTEGRITY IN:",
+                            "UX0:DATA/BLADESLINGER/");
+        goto fail;
+    }
     so_relocate(&g_mod_unity);
     dynlib_resolve_module(&g_mod_unity, 0);
     if (so_apply_kuser_patches_unity(&g_mod_unity) != 0) goto fail;
@@ -254,6 +360,7 @@ int main(int argc, char *argv[]) {
 
         input_vita_poll_and_inject(player);
         test_harness_pre_render(frame);
+        trainer_vita_tick();
         if (frame < 3u) {
             LOGI("Calling nativeRender frame=%u...", (unsigned)(frame + 1u));
             bs_log_flush();
@@ -272,6 +379,11 @@ int main(int argc, char *argv[]) {
             if (fn_resize) fn_resize(&jni, player, 960, 544, 960, 544);
         }
         frame++;
+
+        /* Keep PS Vita from auto-suspending during long cutscenes or gameplay */
+        if ((frame % 300u) == 0u) {
+            sceKernelPowerTick(SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND);
+        }
 
         if (frame == 1 || (frame % 120u) == 0u) {
             LOGI("nativeRender frame=%u ret=%d", (unsigned)frame, (int)cont);

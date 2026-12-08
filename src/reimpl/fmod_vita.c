@@ -18,14 +18,15 @@ static volatile int g_fmod_stop_req = 0;
 static SceUID g_fmod_thread = -1;
 static int g_audio_port = -1;
 
-static int16_t *g_pcm_buf = NULL;
+static int16_t *g_pcm_buf[2] = { NULL, NULL };
+static volatile int g_pcm_idx = 0;
 static size_t g_pcm_bytes = 0;
 static int g_pcm_frames = 512;
 static int g_sample_rate = 44100;
 static jobject g_fmod_obj = NULL;
 
 jobject fmod_vita_get_buffer_obj(void) { return (jobject)&g_fmod_buf_sentinel; }
-void   *fmod_vita_get_buffer_addr(void) { return (void *)g_pcm_buf; }
+void   *fmod_vita_get_buffer_addr(void) { return (void *)g_pcm_buf[g_pcm_idx]; }
 jlong   fmod_vita_get_buffer_capacity(void) { return (jlong)g_pcm_bytes; }
 int     fmod_vita_is_running(void) { return g_fmod_running; }
 
@@ -49,7 +50,7 @@ static int fmod_audio_thread(SceSize args, void *argp) {
         return 0;
     }
 
-    LOGI("[AUDIO] FMOD Vita audio thread started (port=%d, rate=%d Hz, grain=%d frames, buf=%u B)",
+    LOGI("[AUDIO] FMOD Vita audio thread started (port=%d, rate=%d Hz, grain=%d frames, 2x%u B ping-pong)",
          g_audio_port, g_sample_rate, g_pcm_frames, (unsigned)g_pcm_bytes);
 
     uint32_t blocks = 0;
@@ -57,37 +58,45 @@ static int fmod_audio_thread(SceSize args, void *argp) {
     int logged_first = 0;
 
     while (!g_fmod_stop_req) {
-        memset(g_pcm_buf, 0, g_pcm_bytes);
+        int cur = g_pcm_idx;
+        int16_t *buf = g_pcm_buf[cur];
+        memset(buf, 0, g_pcm_bytes);
         jint rc = fn_proc(&jni, g_fmod_obj, fmod_vita_get_buffer_obj());
+        g_pcm_idx = cur ^ 1;
         blocks++;
 
-        int peak = 0;
-        uint64_t sum_sq = 0;
-        size_t nsamples = g_pcm_bytes / sizeof(int16_t);
-        size_t count = 0;
-        for (size_t i = 0; i < nsamples; i += 4) {
-            int v = g_pcm_buf[i];
-            int av = (v < 0) ? -v : v;
-            if (av > peak) peak = av;
-            sum_sq += (uint64_t)av * (uint64_t)av;
-            count++;
-        }
-        int rms = (count > 0) ? (int)sqrt((double)sum_sq / (double)count) : 0;
-        if (peak > 4) {
-            nonzero_blocks++;
-            if (!logged_first) {
-                logged_first = 1;
-                LOGI("[AUDIO] First non-silent FMOD PCM block #%u! peak=%d rms=%d rc=%d",
-                     blocks, peak, rms, (int)rc);
+        /* Only scan PCM peak/RMS when logging or awaiting first audible block
+         * (avoids per-21ms-block sqrt() overhead on the real-time audio core). */
+        int do_log = (blocks == 1u) || ((blocks % 400u) == 0u);
+        if (!logged_first || do_log) {
+            int peak = 0;
+            uint64_t sum_sq = 0;
+            size_t nsamples = g_pcm_bytes / sizeof(int16_t);
+            size_t count = 0;
+            for (size_t i = 0; i < nsamples; i += 4) {
+                int v = buf[i];
+                int av = (v < 0) ? -v : v;
+                if (av > peak) peak = av;
+                sum_sq += (uint64_t)av * (uint64_t)av;
+                count++;
             }
-        }
-        if (blocks == 1 || (blocks % 400) == 0) {
-            LOGI("[AUDIO] blocks=%u nonzero=%u peak=%d rms=%d rc=%d",
-                 blocks, nonzero_blocks, peak, rms, (int)rc);
+            int rms = (count > 0) ? (int)sqrt((double)sum_sq / (double)count) : 0;
+            if (peak > 4) {
+                nonzero_blocks++;
+                if (!logged_first) {
+                    logged_first = 1;
+                    LOGI("[AUDIO] First non-silent FMOD PCM block #%u! peak=%d rms=%d rc=%d",
+                         blocks, peak, rms, (int)rc);
+                }
+            }
+            if (do_log) {
+                LOGI("[AUDIO] blocks=%u nonzero=%u peak=%d rms=%d rc=%d",
+                     blocks, nonzero_blocks, peak, rms, (int)rc);
+            }
         }
 
         if (g_audio_port >= 0) {
-            sceAudioOutOutput(g_audio_port, g_pcm_buf);
+            sceAudioOutOutput(g_audio_port, buf);
         } else {
             sceKernelDelayThread(10000);
         }
@@ -133,13 +142,17 @@ void fmod_vita_start(jobject fmod_device_obj) {
     g_pcm_frames = grain;
     g_pcm_bytes = (size_t)grain * 2 * sizeof(int16_t);
 
-    if (g_pcm_buf) { free(g_pcm_buf); g_pcm_buf = NULL; }
-    g_pcm_buf = (int16_t *)memalign(64, g_pcm_bytes);
-    if (!g_pcm_buf) {
-        LOGE("[AUDIO] Failed to alloc %u B PCM buffer", (unsigned)g_pcm_bytes);
-        return;
+    for (int i = 0; i < 2; i++) {
+        if (g_pcm_buf[i]) { free(g_pcm_buf[i]); g_pcm_buf[i] = NULL; }
+        g_pcm_buf[i] = (int16_t *)memalign(64, g_pcm_bytes);
+        if (!g_pcm_buf[i]) {
+            LOGE("[AUDIO] Failed to alloc %u B ping-pong PCM buffer[%d]", (unsigned)g_pcm_bytes, i);
+            if (i == 1 && g_pcm_buf[0]) { free(g_pcm_buf[0]); g_pcm_buf[0] = NULL; }
+            return;
+        }
+        memset(g_pcm_buf[i], 0, g_pcm_bytes);
     }
-    memset(g_pcm_buf, 0, g_pcm_bytes);
+    g_pcm_idx = 0;
 
     if (g_audio_port < 0) {
         g_audio_port = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_BGM, grain, rate, SCE_AUDIO_OUT_MODE_STEREO);
@@ -156,8 +169,9 @@ void fmod_vita_start(jobject fmod_device_obj) {
 
     g_fmod_stop_req = 0;
     g_fmod_running = 1;
-    /* Pin audio to USER_2 so Core 0 stays dedicated to main/render (KB-CPU-001) */
-    g_fmod_thread = sceKernelCreateThread("fmod_vita_audio", fmod_audio_thread, 0x10000100, 0x20000, 0,
+    /* Pin audio to USER_2 at raised priority (0x100000F0) so Core 0 stays dedicated to main/render
+     * and audio mixing never starves under heavy scene loads. */
+    g_fmod_thread = sceKernelCreateThread("fmod_vita_audio", fmod_audio_thread, 0x100000F0, 0x20000, 0,
                                           SCE_KERNEL_CPU_MASK_USER_2, NULL);
     if (g_fmod_thread >= 0) {
         if (sceKernelStartThread(g_fmod_thread, 0, NULL) < 0) {
@@ -188,8 +202,10 @@ void fmod_vita_close(void) {
         sceAudioOutReleasePort(g_audio_port);
         g_audio_port = -1;
     }
-    if (g_pcm_buf) {
-        free(g_pcm_buf);
-        g_pcm_buf = NULL;
+    for (int i = 0; i < 2; i++) {
+        if (g_pcm_buf[i]) {
+            free(g_pcm_buf[i]);
+            g_pcm_buf[i] = NULL;
+        }
     }
 }

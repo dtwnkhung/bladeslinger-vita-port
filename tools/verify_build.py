@@ -72,6 +72,11 @@ def main() -> int:
             errors.append(f"Unresolved ELF symbols ({len(undef)}): " + ", ".join(undef[:10]))
         else:
             print(f"[OK] ELF {elf}: 0 unresolved strong imports")
+        p_all = subprocess.run([nm_bin, str(elf)], capture_output=True, text=True)
+        if "invoke_splashscreen" in p_all.stdout:
+            errors.append("vitaGL splashscreen symbol 'invoke_splashscreen' linked (rebuild vitaGL with NO_SPLASHSCREEN=1)")
+        else:
+            print("[OK] ELF vitaGL check: NO_SPLASHSCREEN verified (invoke_splashscreen absent)")
 
     if not vpk.is_file():
         errors.append(f"VPK missing: {vpk}")
