@@ -253,6 +253,14 @@ Output artifacts:
 - `build_vita/bladeslinger_vita.self`
 - `build_vita/bladeslinger_vita.vpk`
 
+## ❤️ Support the Project
+
+If you enjoy my work and would like to support future game ports,
+consider buying me a coffee. Donations are completely optional
+and greatly appreciated!
+
+[![Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/quangnhat99905)
+
 ## Credits
 
 - **Kerosene Games / Luma Arcade** for creating *Bladeslinger*.
